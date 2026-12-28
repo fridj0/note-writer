@@ -1,13 +1,17 @@
 //! nw: a small, low-power note writer for the Linux text console.
 
+mod answers;
 mod app;
 mod calc;
 mod console;
 mod editor;
+mod eggs;
 mod known;
+mod letters;
 mod library;
 mod md;
 mod script;
+mod settings;
 mod store;
 mod sync;
 mod system;
@@ -15,6 +19,7 @@ mod theme;
 mod ui;
 mod usb;
 mod view;
+mod words;
 
 use std::env;
 use std::io::stdout;
@@ -31,6 +36,7 @@ use signal_hook::iterator::Signals;
 
 use app::{App, Event, State};
 use console::Console;
+use settings::{Settings, notes_folder};
 
 const HELP: &str = "\
 nw - a small note writer
@@ -38,7 +44,7 @@ nw - a small note writer
   nw            start at the home screen
   nw FILE       open or start a particular file
 
-Notes are kept in ~/notes, or in $NW_DIR if that is set.
+Notes are kept in ~/notes, unless you choose another folder inside nw or set $NW_DIR.
 Inside nw, use the arrow keys and Enter to choose things, and Esc for the menus.
 ";
 
@@ -78,16 +84,20 @@ fn main() -> ExitCode {
 fn start(file: Option<PathBuf>) -> Result<bool, String> {
     let home = env::home_dir().ok_or("couldn't find your home folder")?;
     let set = |name: &str| env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let root = set("NW_DIR").unwrap_or_else(|| home.join("notes"));
+    let settings = Settings::load(
+        set("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join("nw/settings"),
+        home.clone(),
+    );
+    let root = notes_folder(set("NW_DIR"), settings.notes.clone(), &home);
     let root = std::path::absolute(root).map_err(|e| e.to_string())?;
     let state = set("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state")).join("nw/state");
     let file = file.map(std::path::absolute).transpose().map_err(|e| e.to_string())?;
 
     let on_console = console::detect();
-    let console = on_console.then(|| Console::start(State::load(&state).font));
+    let console = on_console.then(|| Console::start(State::load(&state).font, settings.theme));
     let (events, inbox) = mpsc::channel();
     // Open the note before touching the screen, so that any error can be read.
-    let mut app = App::new(root, file, state, events.clone(), console)?;
+    let mut app = App::new(root, file, state, settings, events.clone(), console)?;
 
     let mut terminal = ratatui::try_init().map_err(|e| format!("this needs a terminal ({e})"))?;
     if !on_console {
@@ -113,8 +123,12 @@ fn run(
     events: Sender<Event>,
     inbox: mpsc::Receiver<Event>,
 ) -> Result<(), String> {
-    listen(events).map_err(|e| e.to_string())?;
+    listen(events, app.theme.console).map_err(|e| e.to_string())?;
     while !app.done {
+        if std::mem::take(&mut app.repaint) {
+            // The console only shows new colours on what's drawn after they change.
+            terminal.clear().map_err(|e| e.to_string())?;
+        }
         terminal.draw(|frame| ui::draw(frame, app)).map_err(|e| e.to_string())?;
         // Nothing runs until a key is pressed, a save is due, or the clock changes.
         let first = match app.sleep_for() {
@@ -136,7 +150,7 @@ fn run(
 }
 
 /// Pass on keys, and requests to stop, from threads that sleep until there is one.
-fn listen(events: Sender<Event>) -> std::io::Result<()> {
+fn listen(events: Sender<Event>, on_console: bool) -> std::io::Result<()> {
     let mut signals = Signals::new([SIGTERM, SIGHUP, SIGINT])?;
     let stop = events.clone();
     thread::spawn(move || {
@@ -146,6 +160,7 @@ fn listen(events: Sender<Event>) -> std::io::Result<()> {
     });
     thread::spawn(move || {
         while let Ok(event) = event::read() {
+            let event = if on_console { console::with_held_keys(event) } else { event };
             if events.send(Event::Term(event)).is_err() {
                 return;
             }

@@ -781,6 +781,7 @@ name = "nw"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "libc",
  "ratatui",
  "signal-hook 0.4.7",
  "tempfile",

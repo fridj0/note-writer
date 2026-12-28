@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+libc = "0.2.192"
 ratatui = "0.30.2"
 signal-hook = "0.4.7"
 unicode-segmentation = "1.14.0"

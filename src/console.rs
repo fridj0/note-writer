@@ -6,7 +6,9 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use crate::theme::PALETTE;
+use ratatui::crossterm::event::{Event, KeyCode, KeyModifiers};
+
+use crate::theme::THEMES;
 
 const FONTS: &[(u32, &[u8])] = &[
     (16, include_bytes!("../assets/fonts/nw-16.psf")),
@@ -50,8 +52,8 @@ fn screen_height() -> Option<u32> {
 }
 
 impl Console {
-    /// `size` is the font height chosen last time, if any.
-    pub fn start(size: Option<u32>) -> Console {
+    /// `size` is the font height chosen last time, if any, and `theme` is one of the `THEMES`.
+    pub fn start(size: Option<u32>, theme: usize) -> Console {
         let chosen = size.and_then(|s| FONTS.iter().position(|(h, _)| *h == s));
         let dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map_or_else(std::env::temp_dir, PathBuf::from)
@@ -61,10 +63,7 @@ impl Console {
             size: chosen.unwrap_or_else(|| best_size(screen_height().unwrap_or(1080))),
             font_changed: false,
         };
-        let mut setup = String::new();
-        for (i, rgb) in PALETTE.iter().enumerate() {
-            setup += &format!("\x1b]P{i:X}{rgb:06x}");
-        }
+        let mut setup = colors(theme);
         // A software cursor of no size: nw draws its own, and this stops the kernel
         // waking up several times a second to blink one.
         setup += "\x1b[?17;0;0c";
@@ -77,6 +76,11 @@ impl Console {
             console.load_font();
         }
         console
+    }
+
+    /// Use another of the `THEMES`. What's on the screen has to be drawn again after this.
+    pub fn use_theme(&self, theme: usize) {
+        print(&colors(theme));
     }
 
     fn load_font(&mut self) {
@@ -104,6 +108,40 @@ impl Drop for Console {
         // Default colours, cursor and blanking, then a clear screen.
         print("\x1b]R\x1b[?0c\x1b[?25h\x1b[9;0]\x1b[0m\x1b[2J\x1b[H");
     }
+}
+
+/// What tells the console to use a theme's colours.
+fn colors(theme: usize) -> String {
+    THEMES[theme].colors.iter().enumerate().map(|(i, rgb)| format!("\x1b]P{i:X}{rgb:06x}")).collect()
+}
+
+/// The console sends the same thing for Ctrl+Up as for Up, so this asks it what's held down.
+/// Only for `detect`ed consoles.
+pub fn with_held_keys(mut event: Event) -> Event {
+    if let Event::Key(key) = &mut event
+        && matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
+                | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Delete | KeyCode::Backspace
+        )
+    {
+        key.modifiers |= held(shift_state());
+    }
+    event
+}
+
+/// The kernel's "shift state": a bit each for Shift, AltGr, Ctrl and Alt.
+fn held(state: u8) -> KeyModifiers {
+    let keys = [(1, KeyModifiers::SHIFT), (4, KeyModifiers::CONTROL), (8, KeyModifiers::ALT)];
+    keys.into_iter().filter(|(bit, _)| state & bit != 0).map(|(_, key)| key).collect()
+}
+
+fn shift_state() -> u8 {
+    const GET_SHIFT_STATE: u8 = 6;
+    let mut state = GET_SHIFT_STATE;
+    // SAFETY: TIOCLINUX reads one byte from `state`, and for this question writes one byte back.
+    let result = unsafe { libc::ioctl(0, libc::TIOCLINUX, &raw mut state) };
+    if result == 0 { state } else { 0 }
 }
 
 fn print(s: &str) {
@@ -135,6 +173,21 @@ mod tests {
     }
 
     #[test]
+    fn knows_what_is_held_down() {
+        assert_eq!(held(0), KeyModifiers::NONE);
+        assert_eq!(held(1 | 4), KeyModifiers::SHIFT | KeyModifiers::CONTROL);
+        assert_eq!(held(2), KeyModifiers::NONE);
+        assert_eq!(held(8), KeyModifiers::ALT);
+    }
+
+    #[test]
+    fn sends_a_theme_to_the_console() {
+        let sent = colors(0);
+        assert!(sent.starts_with("\x1b]P014171c\x1b]P1d9776c") && sent.ends_with("\x1b]PFf5f7f9"), "{sent:?}");
+        assert_eq!(sent.len(), 16 * 10);
+    }
+
+    #[test]
     fn fonts_have_every_character_nw_draws() {
         for (size, font) in FONTS {
             let word = |i: usize| u32::from_le_bytes(font[i * 4..i * 4 + 4].try_into().unwrap());
@@ -145,7 +198,9 @@ mod tests {
                 .map(|s| std::str::from_utf8(s).unwrap())
                 .collect();
             let ui = crate::ui::SYMBOLS.chars();
-            for c in crate::script::all().chain(ui).chain(crate::known::GARBLE.chars()).chain(' '..='~') {
+            // In answers, or easy to paste into a note.
+            let more = "€£°±×÷½¼¾√∞≈≠≤≥πθλμσρωφΔΩ–—é".chars();
+            for c in crate::script::all().chain(ui).chain(crate::known::GARBLE.chars()).chain(more).chain(' '..='~') {
                 assert!(chars.contains(c), "{size} has no {c}");
             }
         }

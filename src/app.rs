@@ -5,6 +5,7 @@ use std::env;
 use std::fs;
 use std::io;
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::thread;
@@ -15,13 +16,17 @@ use ratatui::crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventK
 
 use crate::console::Console;
 use crate::editor::{Editor, LineKind, find_all};
-use crate::calc::{self, Answer};
+use crate::calc::{self, Answer, Calc};
+use crate::eggs;
 use crate::known;
+use crate::letters;
 use crate::library::{Corpus, Library, Note, fuzzy, split_date};
+use crate::md;
 use crate::script::Script;
+use crate::settings::{self, DIGITS, Settings};
 use crate::store::{Document, write_atomic};
 use crate::system::Battery;
-use crate::theme::Theme;
+use crate::theme::{THEMES, Theme};
 use crate::view::View;
 use crate::{sync, system, usb};
 
@@ -29,6 +34,8 @@ use crate::{sync, system, usb};
 const SAVE_AFTER: Duration = Duration::from_secs(2);
 /// Save at least this often while typing continues, and wait this long after a failure.
 const SAVE_EVERY: Duration = Duration::from_secs(30);
+/// Work out what's being typed this long after typing stops.
+const GLANCE_AFTER: Duration = Duration::from_millis(400);
 const MAX_HITS: usize = 200;
 /// How many recent notes the home screen lists.
 const RECENT: usize = 5;
@@ -37,6 +44,8 @@ pub enum Event {
     Term(TermEvent),
     /// Background work finished, with something to say.
     Job(Result<String, String>),
+    /// What the line being typed comes to, if anything, and the revision and cursor it was for.
+    Glance((u64, usize), Option<Answer>),
     /// The system asked us to stop.
     Stop,
 }
@@ -67,6 +76,10 @@ pub enum Command {
     SelectAll,
     Mark,
     Calculator,
+    Digits,
+    GreyAnswers,
+    Theme,
+    Folder,
     Save,
     Rename,
     Move,
@@ -99,6 +112,7 @@ pub const MENUS: &[(&str, &[MenuItem])] = &[
         (Command::Move, "Move to another class", ""),
         (Command::Trash, "Move to the trash", ""),
         (Command::NewClass, "New class", ""),
+        (Command::Folder, "Change the notes folder", ""),
         (Command::Home, "Home screen", "F2"),
         (Command::Quit, "Quit", "Ctrl+Q"),
     ]),
@@ -112,6 +126,8 @@ pub const MENUS: &[(&str, &[MenuItem])] = &[
         (Command::Paste, "Paste", "Ctrl+V"),
         (Command::Find, "Find in this note", "Ctrl+F"),
         (Command::Calculator, "Calculator", "Ctrl+K"),
+        (Command::Digits, "Digits in answers", ""),
+        (Command::GreyAnswers, "Grey answers on or off", ""),
     ]),
     ("Format", &[
         (Command::Heading, "Heading (repeat for smaller)", ""),
@@ -128,6 +144,7 @@ pub const MENUS: &[(&str, &[MenuItem])] = &[
         (Command::Sidebar, "Go to the sidebar", "Ctrl+B"),
         (Command::HideSidebar, "Hide the sidebar", ""),
         (Command::TextOnly, "Hide everything but the text", "Ctrl+E"),
+        (Command::Theme, "Colours", ""),
         (Command::Bigger, "Bigger text", "F4"),
         (Command::Smaller, "Smaller text", "F3"),
     ]),
@@ -156,6 +173,8 @@ pub enum Pick {
     Open(PathBuf, Option<Range<usize>>),
     Run(Command),
     CopyTo(usb::Stick),
+    Theme(usize),
+    Digits(usize),
     /// Use this class, which may not exist yet. Empty means none.
     Class(Purpose, String),
     /// Ask what to call a new class first.
@@ -186,6 +205,9 @@ pub enum Source {
     Notes,
     Contents(Corpus),
     Sticks(Vec<usb::Stick>),
+    /// The colours, with the ones to go back to.
+    Themes(usize),
+    Digits,
     /// The classes, starting on the one named.
     Classes(Purpose, String),
 }
@@ -207,6 +229,8 @@ pub enum Question {
     Trash(PathBuf),
     RemoveClass(String),
     PowerOff,
+    /// Where to keep notes from now on.
+    Folder,
     /// A sum, and its answer once worked out.
     Calculator(Option<Answer>),
 }
@@ -225,7 +249,7 @@ impl Ask {
     /// Whether it wants an answer typed in, rather than just Enter or Esc.
     pub fn typed(&self) -> bool {
         use Question::*;
-        matches!(self.question, NewNote(_) | Rename(_) | NewClass(_) | Calculator(_))
+        matches!(self.question, NewNote(_) | Rename(_) | NewClass(_) | Calculator(_) | Folder)
     }
 
     /// For the calculator, the answer if there is one yet.
@@ -272,13 +296,25 @@ pub enum SideRow {
     Note(usize),
 }
 
-/// The answer to a sum just typed in the note.
+/// The answer to a sum just typed in the note, or something else to offer.
 struct Sum {
     /// The revision and cursor position it belongs to.
     at: (u64, usize),
-    answer: Answer,
+    /// None for something silly, which is only shown in the note.
+    answer: Option<Answer>,
+    /// Whether it was asked for with "=".
+    asked: bool,
     /// What Tab puts in the note, with a space first if there was one before the "=".
     text: String,
+    /// Whether a space has been typed in front of it since.
+    spaced: bool,
+}
+
+impl Sum {
+    /// What to add at the cursor, which there may be a space in front of already.
+    fn to_add(&self) -> &str {
+        if self.spaced { self.text.strip_prefix(' ').unwrap_or(&self.text) } else { &self.text }
+    }
 }
 
 pub struct Message {
@@ -304,6 +340,12 @@ pub struct App {
     pub text_only: bool,
     pub message: Option<Message>,
     sum: Option<Sum>,
+    /// When to work out what's being typed.
+    glance_at: Option<Instant>,
+    glancing: bool,
+    pub settings: Settings,
+    /// Draw everything again, because the console's colours changed.
+    pub repaint: bool,
     /// Jump the screen to the cursor instead of scrolling just enough.
     pub center: bool,
     pub done: bool,
@@ -379,6 +421,7 @@ impl App {
         root: PathBuf,
         file: Option<PathBuf>,
         state_file: PathBuf,
+        settings: Settings,
         jobs: Sender<Event>,
         console: Option<Console>,
     ) -> Result<App, String> {
@@ -396,7 +439,7 @@ impl App {
         ed.move_to(cursor, false);
         let (class, _) = library.name_of(&path);
         Ok(App {
-            theme: Theme { console: console.is_some() },
+            theme: Theme { console: console.is_some(), at: settings.theme },
             open_classes: HashSet::from([class]),
             library,
             saved_revision: Some(ed.revision()),
@@ -418,6 +461,10 @@ impl App {
             console,
             font: state.font,
             sum: None,
+            glance_at: None,
+            glancing: false,
+            settings,
+            repaint: false,
             first_change: None,
             last_change: Instant::now(),
             retry_save: None,
@@ -456,10 +503,29 @@ impl App {
         self.doc.size(self.ed.text())
     }
 
+    fn here(&self) -> (u64, usize) {
+        (self.ed.revision(), self.ed.cursor())
+    }
+
+    fn offered(&self) -> Option<&Sum> {
+        self.sum.as_ref().filter(|s| s.at == self.here() && !self.home && !self.side_focus)
+    }
+
     /// The answer to the sum before the cursor, if it was just typed.
     pub fn sum(&self) -> Option<&Answer> {
-        let here = (self.ed.revision(), self.ed.cursor());
-        self.sum.as_ref().filter(|s| s.at == here && !self.home && !self.side_focus).map(|s| &s.answer)
+        self.offered()?.answer.as_ref()
+    }
+
+    /// Whether that sum ended in "=", rather than being worked out without asking.
+    pub fn asked(&self) -> bool {
+        self.offered().is_some_and(|s| s.asked)
+    }
+
+    /// What to show in grey after the cursor, which Tab puts in the note.
+    pub fn grey(&self) -> Option<&str> {
+        let rest = &self.ed.text()[self.ed.cursor()..];
+        let clear = rest.lines().next().is_none_or(|rest| rest.trim().is_empty());
+        self.offered().filter(|_| clear && self.settings.grey).map(Sum::to_add)
     }
 
     pub fn battery(&self) -> Option<&Battery> {
@@ -508,6 +574,7 @@ impl App {
             Question::Rename(from) if !ask.input.trim().is_empty() => {
                 self.library.path_for(&self.library.name_of(from).0, ask.input.trim())
             }
+            Question::Folder => return None,
             _ => return None,
         };
         Some(place(&path))
@@ -532,7 +599,8 @@ impl App {
             let ms = u64::from(now.second()) * 1000 + u64::from(now.timestamp_subsec_millis());
             Duration::from_millis(60_050 - ms.min(60_000))
         });
-        save.into_iter().chain(clock).min()
+        let glance = self.glance_at.filter(|_| !self.glancing).map(|d| d.saturating_duration_since(Instant::now()));
+        save.into_iter().chain(clock).chain(glance).min()
     }
 
     pub fn tick(&mut self) {
@@ -543,6 +611,59 @@ impl App {
         if self.save_due().is_some_and(|d| d <= Instant::now()) {
             self.save();
         }
+        if !self.glancing && self.glance_at.is_some_and(|d| d <= Instant::now()) {
+            self.glance_at = None;
+            self.glance();
+        }
+    }
+
+    // --- answers offered without asking ---
+
+    /// Something was typed, so see what can be offered after it.
+    fn offer(&mut self) {
+        if !self.settings.grey || self.offered().is_some() {
+            return;
+        }
+        self.sum = None;
+        let Some((above, line)) = self.typing() else { return };
+        if let Some(silly) = eggs::offer(line) {
+            // ", down by a river" follows straight on.
+            let space = if silly.starts_with(['\n', ',', '.', ' ']) { "" } else { " " };
+            let text = format!("{space}{silly}");
+            let spaced = line.ends_with(' ');
+            self.sum = Some(Sum { at: self.here(), answer: None, asked: false, text, spaced });
+        } else if calc::may_be_sum(line) && !md::in_code(self.ed.text(), above.len()) {
+            self.glance_at = Some(Instant::now() + GLANCE_AFTER);
+        }
+    }
+
+    /// The text above the cursor's line and the line itself, if the cursor is at its end.
+    fn typing(&self) -> Option<(&str, &str)> {
+        let (text, at) = (self.ed.text(), self.ed.cursor());
+        let rest = &text[at..self.ed.line_end(at)];
+        let start = self.ed.line_start(at);
+        (rest.trim().is_empty() && self.ed.selection().is_none()).then(|| (&text[..start], &text[start..at]))
+    }
+
+    /// Work out what's being typed, on the side so that it never holds up typing.
+    fn glance(&mut self) {
+        let Some((above, line)) = self.typing().filter(|_| self.sum.is_none()) else { return };
+        let (above, line) = (above.to_owned(), line.to_owned());
+        let (calc, here, jobs) = (self.calc(), self.here(), self.jobs.clone());
+        self.glancing = true;
+        thread::spawn(move || {
+            // Whatever goes wrong in there, nw has to hear that it's over.
+            let answer = catch_unwind(AssertUnwindSafe(|| calc.glance(&line, &above))).ok().flatten();
+            let _ = jobs.send(Event::Glance(here, answer));
+        });
+    }
+
+    fn glanced(&mut self, at: (u64, usize), answer: Option<Answer>) {
+        self.glancing = false;
+        let Some(answer) = answer.filter(|_| at == self.here() && self.sum.is_none() && self.settings.grey) else { return };
+        let spaced = self.ed.text()[..at.1].ends_with(' ');
+        let text = format!(" {}", answer.shown());
+        self.sum = Some(Sum { at, answer: Some(answer), asked: false, text, spaced });
     }
 
     // --- saving and opening ---
@@ -751,6 +872,7 @@ impl App {
                 self.side_at = self.side_at.min(self.side_rows().len().saturating_sub(1));
                 self.reload();
             }
+            Event::Glance(at, answer) => self.glanced(at, answer),
             Event::Stop => {
                 self.save();
                 self.save_state();
@@ -781,9 +903,13 @@ impl App {
 
     fn key(&mut self, key: KeyEvent) {
         self.message = None;
-        // Tab puts the answer in, and a space leaves it there to use. Anything else drops it.
-        if !matches!(key.code, KeyCode::Tab | KeyCode::Char(' ')) || !key.modifiers.is_empty() {
-            self.sum = None;
+        // Tab puts the answer in, and a space or saving leaves it there to use. Anything else drops it.
+        let saving = key.code == KeyCode::Char('s') && key.modifiers == KeyModifiers::CONTROL;
+        if !saving {
+            self.glance_at = None;
+            if !matches!(key.code, KeyCode::Tab | KeyCode::Char(' ')) || !key.modifiers.is_empty() {
+                self.sum = None;
+            }
         }
         if key.code != KeyCode::Char('q') {
             self.quit_anyway = false;
@@ -813,6 +939,8 @@ impl App {
             app.ed.move_to(to, shift);
         };
         let goal = match key.code {
+            KeyCode::Up if ctrl => Some(self.ed.block_up(at)),
+            KeyCode::Down if ctrl => Some(self.ed.block_down(at)),
             KeyCode::Up => return vertical(self, -1),
             KeyCode::Down => return vertical(self, 1),
             KeyCode::PageUp => return vertical(self, -(self.page as isize)),
@@ -848,6 +976,8 @@ impl App {
             KeyCode::Char('h' | 'w') if ctrl => self.ed.delete_word_left(),
             KeyCode::Backspace if ctrl || alt => self.ed.delete_word_left(),
             KeyCode::Backspace => self.ed.backspace(),
+            KeyCode::Delete if ctrl || alt => self.ed.delete_word_right(),
+            KeyCode::Char('d') if alt => self.ed.delete_word_right(),
             KeyCode::Delete => self.ed.delete(),
             KeyCode::Enter if self.ed.marking() => self.run(Command::Copy),
             KeyCode::Char('j') if ctrl => self.enter(),
@@ -855,10 +985,10 @@ impl App {
             // The console sends Shift+Tab as Alt+Tab.
             KeyCode::BackTab => self.ed.outdent(),
             KeyCode::Tab if shift || alt => self.ed.outdent(),
-            KeyCode::Tab => match self.sum().is_some().then(|| self.sum.take()).flatten() {
+            KeyCode::Tab => match self.offered().is_some().then(|| self.sum.take()).flatten() {
                 Some(sum) => {
-                    let spaced = self.ed.text()[..at].ends_with(' ');
-                    self.ed.insert_str(if spaced { sum.text.trim_start() } else { &sum.text });
+                    self.ed.clear_selection();
+                    self.ed.insert_str(sum.to_add());
                 }
                 None => self.ed.indent(),
             },
@@ -872,7 +1002,7 @@ impl App {
                     // Anything without a small form, like a space or capital, ends it.
                     self.script = None;
                 }
-                let answered = self.sum().is_some();
+                let answered = c == ' ' && self.offered().is_some();
                 match raised {
                     Some(raised) => self.ed.insert_char(raised),
                     None => {
@@ -887,6 +1017,9 @@ impl App {
                             }
                         } else if answered && let Some(sum) = &mut self.sum {
                             sum.at = (self.ed.revision(), self.ed.cursor());
+                            sum.spaced = true;
+                        } else {
+                            self.repeat_under_stress();
                         }
                     }
                 }
@@ -900,6 +1033,18 @@ impl App {
                 self.work_out_line();
             }
             self.edited();
+            if !matches!(key.code, KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter | KeyCode::Delete) {
+                self.offer();
+            }
+        }
+    }
+
+    /// King Crimson's "Indiscipline": "I repeat myself when under stress. I repeat myself when…"
+    fn repeat_under_stress(&mut self) {
+        let Some((_, line)) = self.typing() else { return };
+        let words = letters::strip_marks(line).trim();
+        if words.eq_ignore_ascii_case("I repeat myself when under stress") && line.ends_with(['s', 'S']) {
+            self.ed.repeat_line();
         }
     }
 
@@ -912,40 +1057,20 @@ impl App {
         if line.ends_with(['=', '<', '>', '!']) {
             return;
         }
-        let folder = self.calc_folder();
-        let mut problem = None;
-        let alone = line.trim().trim_start_matches("- ").trim_start_matches("* ");
-        let letter = alone.chars().next().filter(|c| "xyz".contains(*c) && alone.len() == 1);
-        let answer = if let Some(letter) = letter {
-            // "x =" under an equation asks for its answer.
-            let above = text[..start].lines().rev().find(|l| !l.trim().is_empty());
-            let solved = above.and_then(|equation| calc::solve(letter, equation, &folder));
-            solved.and_then(|solved| solved.map_err(|e| problem = Some(e)).ok())
-        } else if let Some(sum) = calc::find(line) {
-            calc::work_out(sum, &folder).map_err(|e| problem = Some(e)).ok().filter(Answer::plain)
-        } else if let Some(answer) = known::answer(line) {
-            Some(answer)
-        } else {
-            let found = calc::guesses(line).into_iter().find_map(|sum| match calc::work_out(sum, &folder) {
-                Err(e) if e == calc::MISMATCH => {
-                    problem = Some(e);
-                    None
-                }
-                other => other.ok(),
-            });
-            found.filter(Answer::plain)
-        };
-        if let Some(answer) = answer {
-            let space = if line.ends_with(' ') { " " } else { "" };
-            let text = format!("{space}{}", answer.alone());
-            self.sum = Some(Sum { at: (self.ed.revision(), at), answer, text });
-        } else if let Some(problem) = problem {
-            self.say(cant_work_out(&problem));
+        match self.calc().finish(line, &text[..start]) {
+            Some(Ok(answer)) => {
+                let space = if line.ends_with(' ') { " " } else { "" };
+                let text = format!("{space}{}", answer.alone());
+                self.sum = Some(Sum { at: self.here(), answer: Some(answer), asked: true, text, spaced: false });
+                self.sum.as_mut().unwrap().spaced = self.ed.text()[..at].ends_with(' ');
+            }
+            Some(Err(problem)) => self.say(cant_work_out(&problem)),
+            None => {}
         }
     }
 
-    fn calc_folder(&self) -> PathBuf {
-        self.state_file.with_file_name("qalc")
+    fn calc(&self) -> Calc {
+        Calc { folder: self.state_file.with_file_name("qalc"), rounding: self.settings.rounding(), ..Calc::default() }
     }
 
     fn calculator_key(&mut self, mut ask: Ask, key: KeyEvent, changed: bool) {
@@ -961,7 +1086,7 @@ impl App {
             if known::zero_over_zero(&ask.input) {
                 self.crash(None);
             }
-            match calc::work_out(&ask.input, &self.calc_folder()) {
+            match self.calc().work_out(&ask.input, self.ed.text()) {
                 Ok(worked) => *answer = Some(worked),
                 Err(e) => self.complain(cant_work_out(&e)),
             }
@@ -1192,6 +1317,24 @@ impl App {
                 }
                 None => self.complain("Use your terminal's own setting to change the text size here"),
             },
+            Command::Theme => self.pick(Source::Themes(self.theme.at), "Colours"),
+            Command::Digits => self.pick(Source::Digits, "Digits in answers"),
+            Command::GreyAnswers => {
+                self.settings.grey = !self.settings.grey;
+                self.sum = None;
+                self.say(match self.settings.grey {
+                    true => "Answers show up in grey as you type, and Tab puts one in the note",
+                    false => "No more grey answers. Typing = after a sum still works it out",
+                });
+                self.keep_settings();
+            }
+            Command::Folder => {
+                let now = place(&self.library.root);
+                self.ask(Question::Folder, "Change the notes folder", "Folder", "Use it");
+                if let Some(Popup::Ask(ask)) = &mut self.popup {
+                    ask.input = now;
+                }
+            }
             Command::Dimmer | Command::Brighter => {
                 match system::brightness(command == Command::Brighter) {
                     Ok(text) => self.say(text),
@@ -1214,6 +1357,60 @@ impl App {
         if self.ed.revision() != before {
             self.edited();
         }
+    }
+
+    fn keep_settings(&mut self) {
+        if let Err(e) = self.settings.save() {
+            self.complain(format!("Couldn't keep that for next time: {e}"));
+        }
+    }
+
+    fn use_theme(&mut self, theme: usize) {
+        if theme != self.theme.at {
+            self.theme.at = theme;
+            if let Some(console) = &self.console {
+                console.use_theme(theme);
+                self.repaint = true;
+            }
+        }
+    }
+
+    /// Show the theme that's highlighted.
+    fn try_theme(&mut self, p: &Picker) {
+        if let Source::Themes(_) = p.source
+            && let Some(Item { pick: Pick::Theme(theme), .. }) = p.items.get(p.selected)
+        {
+            self.use_theme(*theme);
+        }
+    }
+
+    /// Keep notes in another folder from now on. The ones there are stay where they are.
+    fn change_folder(&mut self, typed: &str) -> io::Result<()> {
+        let folder = settings::typed_folder(typed, &self.settings.home).map_err(io::Error::other)?;
+        if !self.save() {
+            return Err(io::Error::other("this note couldn't be saved first"));
+        }
+        fs::create_dir_all(&folder)?;
+        if folder != self.library.root {
+            let library = Library::open(folder.clone());
+            // Open something from there, so that the next note doesn't end up in the old folder.
+            let next = library.notes.first().map_or_else(|| library.new_note("", "", &today()).0, |n| n.path.clone());
+            let before = std::mem::replace(&mut self.library, library);
+            if !self.open(&next, None) {
+                self.library = before;
+                return Ok(());
+            }
+            self.open_classes = HashSet::from([self.library.name_of(&next).0]);
+            self.side_at = 0;
+            self.run(Command::Home);
+        }
+        self.settings.notes = Some(folder);
+        self.say(match env::var_os("NW_DIR").filter(|v| !v.is_empty()) {
+            Some(_) => "Changed, but only until you quit: NW_DIR is set, and that goes first".to_owned(),
+            None => format!("Notes are now kept in {}", place(&self.library.root)),
+        });
+        self.keep_settings();
+        Ok(())
     }
 
     fn toggle_script(&mut self, script: Script) {
@@ -1317,6 +1514,7 @@ impl App {
             }
             // It has its own keys.
             Question::Calculator(_) => {}
+            Question::Folder => self.change_folder(&ask.input)?,
             Question::Trash(path) => {
                 let current = *path == self.doc.path;
                 if current && !self.save() {
@@ -1371,6 +1569,9 @@ impl App {
             return self.quit();
         }
         if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
+            if let Popup::Pick(Picker { source: Source::Themes(before), .. }) = popup {
+                self.use_theme(before);
+            }
             return;
         }
         let input = match &mut popup {
@@ -1407,6 +1608,7 @@ impl App {
                     _ if changed => self.fill(&mut p),
                     _ => {}
                 }
+                self.try_theme(&p);
                 self.popup = Some(Popup::Pick(p));
             }
             Popup::Find(mut f) => {
@@ -1508,6 +1710,21 @@ impl App {
                     add(&stick.name, Item::new(&stick.name, "", Pick::CopyTo(stick.clone())));
                 }
             }
+            Source::Themes(_) => {
+                for (i, theme) in THEMES.iter().enumerate() {
+                    add(theme.name, Item::new(theme.name, "", Pick::Theme(i)));
+                }
+            }
+            Source::Digits => {
+                for (i, (name, _, rounding)) in DIGITS.iter().enumerate() {
+                    let calc = Calc { rounding: *rounding, ..Calc::default() };
+                    let example = match rounding {
+                        Some(_) => calc.round("142.857142857142857142857142857142857"),
+                        None => "142.8571429".to_owned(),
+                    };
+                    add(name, Item::new(*name, format!("1000/7 = {example}"), Pick::Digits(i)));
+                }
+            }
             Source::Classes(purpose, _) => {
                 for class in &self.library.classes {
                     let count = match self.library.in_class(class).count() {
@@ -1539,6 +1756,11 @@ impl App {
         }
         scored.sort_by_key(|(score, _)| -score);
         p.items = scored.into_iter().map(|(_, item)| item).collect();
+        match p.source {
+            Source::Themes(now) if p.query.is_empty() => p.selected = now,
+            Source::Digits if p.query.is_empty() => p.selected = self.settings.digits,
+            _ => {}
+        }
         if let Source::Classes(purpose, start) = &p.source {
             let typed = p.query.trim();
             let classes = &self.library.classes;
@@ -1568,6 +1790,17 @@ impl App {
             }
             Pick::Run(command) => self.run(command),
             Pick::CopyTo(stick) => self.copy_to(stick),
+            Pick::Theme(theme) => {
+                self.use_theme(theme);
+                self.settings.theme = theme;
+                self.say(format!("Colours: {}", THEMES[theme].name));
+                self.keep_settings();
+            }
+            Pick::Digits(digits) => {
+                self.settings.digits = digits;
+                self.say(format!("Digits in answers: {}", DIGITS[digits].0.to_lowercase()));
+                self.keep_settings();
+            }
             Pick::NameClass(purpose) => {
                 self.ask(Question::NewClass(Some(purpose)), "New class", "Name", "Next");
             }
@@ -1585,16 +1818,20 @@ impl App {
     }
 }
 
+/// Take the last word off, or the last folder of a path.
+fn cut_word(text: &mut String) {
+    let kept = text.trim_end().trim_end_matches('/');
+    let cut = kept.rfind([' ', '/']).map_or(0, |i| i + 1);
+    text.truncate(cut);
+}
+
 /// Apply a key to a one-line input. Returns whether it changed.
 fn edit_line(text: &mut String, key: KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
-        KeyCode::Char('h' | 'w') if ctrl => {
-            let kept = text.trim_end();
-            let cut = kept.rfind([' ', '/']).map_or(0, |i| i + 1);
-            text.truncate(cut);
-        }
+        KeyCode::Char('h' | 'w') if ctrl => cut_word(text),
         KeyCode::Char('u') if ctrl => text.clear(),
+        KeyCode::Backspace if ctrl || key.modifiers.contains(KeyModifiers::ALT) => cut_word(text),
         KeyCode::Backspace => drop(text.pop()),
         KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => text.push(c),
         _ => return false,
@@ -1604,7 +1841,7 @@ fn edit_line(text: &mut String, key: KeyEvent) -> bool {
 
 fn works_from_home(command: Command) -> bool {
     use Command::*;
-    matches!(command, NewNote | OpenNote | SearchAll | NewClass | Save | Sync | Usb | Smaller | Bigger
+    matches!(command, NewNote | OpenNote | SearchAll | NewClass | Theme | Digits | GreyAnswers | Folder | Save | Sync | Usb | Smaller | Bigger
         | Dimmer | Brighter | Wifi | Sleep | PowerOff | Menu | Home | Quit)
 }
 
@@ -1680,7 +1917,8 @@ mod tests {
             fs::write(path, text).unwrap();
         }
         let (tx, jobs) = channel();
-        let app = App::new(root.clone(), None, dir.path().join("state"), tx, None).unwrap();
+        let settings = Settings::load(dir.path().join("settings"), dir.path().to_owned());
+        let app = App::new(root.clone(), None, dir.path().join("state"), settings, tx, None).unwrap();
         let screen = Terminal::new(TestBackend::new(110, 30)).unwrap();
         let mut desk = Desk { app, screen, root, jobs, _dir: dir };
         desk.draw();
@@ -1823,7 +2061,7 @@ mod tests {
         d.keys("<Tab><Enter>");
         assert!(d.app.ed.text().ends_with("5+5= 10\n"));
         // Typing on, moving away or opening something else drops it, and Tab indents as usual.
-        for dropped in ["6*7=x", "6*7=<Left>", "6*7=^k<Esc>", "6*7=^s", "x=", "about 5="] {
+        for dropped in ["6*7=x", "6*7=<Left>", "6*7=^k<Esc>", "q=", "about 5="] {
             d.keys(dropped);
             assert!(d.app.sum().is_none(), "{dropped}");
             d.keys("<End><Tab>");
@@ -1832,7 +2070,7 @@ mod tests {
         }
         // In degrees or radians?
         d.keys("sin(30)=");
-        assert!(d.draw().contains("For degrees: sin(30 deg)"), "{}", d.draw());
+        assert!(d.draw().contains("For degrees: sin(30°)"), "{}", d.draw());
     }
 
     #[test]
@@ -1864,6 +2102,7 @@ mod tests {
             ("x^2 = 4||x =", "x² = 4\n\nx = 2 or -2"),
             ("Q1: 2^x + log(x) = 3|x=", "Q1: 2ˣ + log(x) = 3\nx=1.497990825"),
             ("y = 2x + 1|x =", "y = 2x + 1\nx = 0.5y - 0.5"),
+            ("6*7=q|q =", "6*7=q\nq = 42"),
         ];
         std::thread::scope(|scope| {
             for part in sums.chunks(sums.len().div_ceil(4)) {
@@ -1880,7 +2119,7 @@ mod tests {
                 });
             }
         });
-        for quiet in ["5 people in class =", "9/10 in maths =", "P*V = 3x|x =", "f(x) = 2x|x =", "a == b ="] {
+        for quiet in ["5 people in class =", "9/10 in maths =", "f(x) = 2x|x =", "a == b ="] {
             let mut d = desk(&[]);
             d.keys(&quiet.replace('|', "<Enter>"));
             assert!(d.app.sum().is_none() && d.app.message.is_none(), "{quiet}");
@@ -2275,9 +2514,276 @@ mod tests {
         d.keys("^t");
         assert_eq!((d.app.ed.text(), d.app.popup.is_none()), ("- [ ] ", true));
         // The menu stays for things that take a few presses.
-        d.app.popup = Some(Popup::Menu(Menu { menu: 3, item: 3 }));
+        d.app.popup = Some(Popup::Menu(Menu { menu: 3, item: 4 }));
         d.keys("<Enter>");
         assert!(matches!(d.app.popup, Some(Popup::Menu(_))));
+    }
+
+    /// Wait for what's being typed to be worked out.
+    fn look(d: &mut Desk) {
+        assert!(d.app.sleep_for().unwrap() <= GLANCE_AFTER);
+        d.app.glance_at = Some(Instant::now());
+        d.app.tick();
+        let event = d.jobs.recv_timeout(Duration::from_secs(20)).unwrap();
+        d.app.handle(event);
+    }
+
+    #[test]
+    fn starless() {
+        let mut d = desk(&[]);
+        d.keys("- Starles");
+        assert_eq!(d.app.grey(), None);
+        d.keys("s");
+        assert_eq!(d.app.grey(), Some(" and bible black"));
+        assert!(d.draw().contains("- Starless and bible black") || d.draw().contains("Starless and bible black"));
+        assert_eq!(d.app.ed.text(), "- Starless");
+        // No sum is being worked out, and a space makes no difference.
+        assert_eq!(d.app.glance_at, None);
+        d.keys(" ");
+        assert_eq!(d.app.grey(), Some("and bible black"));
+        d.keys("<Tab>");
+        assert_eq!(d.app.ed.text(), "- Starless and bible black");
+        assert_eq!(d.app.grey(), None);
+        d.keys("^z");
+        assert_eq!(d.app.ed.text(), "- Starless ");
+        // Anything else drops it, and Tab indents again.
+        for dropped in ["x", "<Left>", "<Back>", "<Enter>"] {
+            d.keys("<End><Enter>starless");
+            assert!(d.app.grey().is_some());
+            d.keys(dropped);
+            assert_eq!(d.app.grey(), None, "{dropped}");
+        }
+        // Only at the end of a line.
+        let mut d = desk(&[]);
+        d.keys(" night<Home>starless");
+        assert_eq!(d.app.grey(), None);
+    }
+
+    #[test]
+    fn silly_answers_with_line_breaks() {
+        let mut d = desk(&[]);
+        d.keys("may the force be with you =");
+        let screen = d.draw();
+        assert!(screen.contains("And with you. F = ma"), "{screen}");
+        d.keys("<Tab>");
+        assert_eq!(d.app.ed.text(), "may the force be with you = And with you.\nF = ma");
+        d.keys("<Enter>close to the edge");
+        assert_eq!(d.app.grey(), Some(", down by a river"));
+        d.keys("<Tab>");
+        assert!(d.app.ed.text().ends_with("\nclose to the edge, down by a river"));
+    }
+
+    #[test]
+    fn repeats_itself_when_under_stress() {
+        let mut d = desk(&[]);
+        d.keys("I repeat myself when under stres");
+        assert!(!d.app.ed.text().contains('\n'));
+        d.keys("s");
+        let twice = "I repeat myself when under stress\nI repeat myself when under stress";
+        assert_eq!(d.app.ed.text(), twice);
+        assert_eq!(d.app.ed.cursor(), twice.len());
+        // Undo takes away just the repeat.
+        d.keys("^z");
+        assert_eq!(d.app.ed.text(), "I repeat myself when under stress");
+        // Case doesn't matter, and lists stay lists.
+        let mut d = desk(&[("n.md", "above\n\nbelow\n")]);
+        d.keys("^on<Enter><Down>  - i repeat myself when under stress!");
+        let line = "  - i repeat myself when under stress";
+        assert_eq!(d.app.ed.text(), format!("above\n{line}\n{line}!\nbelow\n"));
+        // Only as a line of its own.
+        for other in ["so I repeat myself when under stress", "I repeat myself when under stresses"] {
+            let mut d = desk(&[]);
+            d.keys(other);
+            assert_eq!(d.app.ed.text().contains('\n'), other.ends_with("es"), "{other}");
+        }
+        let mut d = desk(&[]);
+        d.keys(" and more<Home>I repeat myself when under stress");
+        assert!(!d.app.ed.text().contains('\n'));
+    }
+
+    #[test]
+    fn grey_answers() {
+        if !has_qalc() {
+            return;
+        }
+        let mut d = desk(&[]);
+        d.keys("so 5 + 3");
+        look(&mut d);
+        assert_eq!(d.app.grey(), Some(" = 8"));
+        let screen = d.draw();
+        assert!(screen.contains("so 5 + 3 = 8") && screen.contains("Add to note"), "{screen}");
+        assert_eq!(d.app.ed.text(), "so 5 + 3");
+        d.keys(" ");
+        assert_eq!(d.app.grey(), Some("= 8"));
+        d.keys("^s");
+        assert_eq!(d.app.grey(), Some("= 8"));
+        d.keys("<Tab>");
+        assert_eq!(d.app.ed.text(), "so 5 + 3 = 8");
+        assert_eq!((d.app.grey(), d.app.glance_at), (None, None));
+        // With everything hidden, only the note changes.
+        d.keys("^e<Enter>2*8");
+        look(&mut d);
+        assert!(d.draw().contains("2*8 = 16") && !d.draw().contains("Add to note"), "{}", d.draw());
+        d.keys("^e");
+        // Typing "=" asks properly, whether or not there was one in grey.
+        d.keys("<Enter>6*7");
+        look(&mut d);
+        d.keys("=");
+        assert_eq!((d.app.asked(), d.app.grey()), (true, Some("42")));
+        d.keys("<Tab><Enter>");
+        assert!(d.app.ed.text().ends_with("6*7=42\n"));
+        // It uses what's higher up.
+        d.keys("m = 5 kg<Enter>a = 3 m/s²<Enter>F = m*a");
+        look(&mut d);
+        assert_eq!(d.app.grey(), Some(" = 15 N"));
+    }
+
+    #[test]
+    fn late_grey_answers_are_dropped() {
+        if !has_qalc() {
+            return;
+        }
+        let mut d = desk(&[]);
+        d.keys("5 + 3");
+        d.app.glance_at = Some(Instant::now());
+        d.app.tick();
+        assert!(d.app.glancing);
+        // Typed on before it was ready: the next look waits for this one.
+        d.keys("0");
+        d.app.glance_at = Some(Instant::now());
+        d.app.tick();
+        assert!(d.app.glance_at.is_some());
+        let event = d.jobs.recv_timeout(Duration::from_secs(20)).unwrap();
+        d.app.handle(event);
+        assert_eq!(d.app.grey(), None);
+        look(&mut d);
+        assert_eq!(d.app.grey(), Some(" = 35"));
+        // Nothing runs for ordinary writing, in code, in the middle of a line, or when it's turned off.
+        for quiet in ["The French Revolution", "```<Enter>5 + 3", "<Enter>```<Enter> more<Home>5 + 3", "<End><Enter>5 + 3<Left>"] {
+            d.keys("<End><Enter>");
+            d.keys(quiet);
+            assert_eq!(d.app.glance_at, None, "{quiet}");
+        }
+        d.keys("^s");
+        d.app.run(Command::GreyAnswers);
+        d.keys("<End><Enter>5 + 3");
+        assert_eq!(d.app.glance_at, None);
+        d.keys("<Enter>starless");
+        assert_eq!(d.app.grey(), None);
+        assert!(!Settings::load(d._dir.path().join("settings"), PathBuf::new()).grey);
+        // "=" still works.
+        d.keys("<Enter>5 + 3 =");
+        assert!(d.app.asked() && d.draw().contains("Add to note"));
+    }
+
+    #[test]
+    fn moving_and_deleting_by_words_and_blocks() {
+        let mut d = desk(&[("n.md", "one two\nthree\n\n\nfour five\nsix\n")]);
+        let ctrl = KeyModifiers::CONTROL;
+        d.keys("^on<Enter>");
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            d.press(KeyCode::Down, ctrl);
+            seen.push(d.app.ed.cursor());
+        }
+        for _ in 0..3 {
+            d.press(KeyCode::Up, ctrl);
+            seen.push(d.app.ed.cursor());
+        }
+        assert_eq!(seen, [16, 30, 30, 16, 0, 0]);
+        d.press(KeyCode::Down, ctrl | KeyModifiers::SHIFT);
+        assert_eq!(d.app.ed.selection(), Some(0..16));
+        d.keys("<Up>");
+        d.press(KeyCode::Up, ctrl);
+        d.press(KeyCode::Delete, ctrl);
+        assert!(d.app.ed.text().starts_with("two\n") || d.app.ed.text().starts_with(" two\n"), "{}", d.app.ed.text());
+        d.keys("<End>");
+        d.press(KeyCode::Delete, KeyModifiers::ALT);
+        assert!(d.app.ed.text().contains("twothree"));
+        d.press(KeyCode::Backspace, ctrl);
+        assert!(!d.app.ed.text().contains("two") && d.app.ed.text().contains("three"));
+        // In a box too.
+        d.keys("^fsome words again");
+        d.press(KeyCode::Backspace, ctrl);
+        assert!(d.draw().contains("some words ") && !d.draw().contains("again"));
+    }
+
+    #[test]
+    fn choosing_colours() {
+        let mut d = desk(&[]);
+        let saved = d._dir.path().join("settings");
+        let back = |d: &mut Desk| {
+            d.draw();
+            d.screen.backend().buffer()[(0, 15)].bg
+        };
+        let before = back(&mut d);
+        d.app.run(Command::Theme);
+        assert!(d.draw().contains("Gruvbox") && d.draw().contains("Paper"));
+        // Looking changes the colours right away, and Esc puts them back.
+        d.keys("<Down><Down>");
+        assert_eq!(d.app.theme.at, 2);
+        assert_ne!(back(&mut d), before);
+        d.keys("<Esc>");
+        assert_eq!((d.app.theme.at, back(&mut d)), (0, before));
+        assert!(!saved.exists());
+        d.app.run(Command::Theme);
+        d.keys("nord<Enter>");
+        assert_eq!(THEMES[d.app.theme.at].name, "Nord");
+        let settings = Settings::load(saved, PathBuf::new());
+        assert_eq!(THEMES[settings.theme].name, "Nord");
+        // It starts on the one in use.
+        d.app.run(Command::Theme);
+        d.keys("<Enter>");
+        assert_eq!(THEMES[d.app.theme.at].name, "Nord");
+    }
+
+    #[test]
+    fn choosing_digits() {
+        if !has_qalc() {
+            return;
+        }
+        let mut d = desk(&[]);
+        d.app.run(Command::Digits);
+        let screen = d.draw();
+        assert!(screen.contains("= 142.86 ") && screen.contains("= 142.8571429 "), "{screen}");
+        d.keys("<Enter>1000/7 =<Tab><Enter>");
+        assert_eq!(d.app.ed.text(), "1000/7 = 142.8571429\n");
+        d.app.run(Command::Digits);
+        d.keys("2 dec<Enter>1000/7 =<Tab><Enter>1/7 to 3 decimal places =<Tab>");
+        assert_eq!(d.app.ed.text(), "1000/7 = 142.8571429\n1000/7 = 142.86\n1/7 to 3 decimal places = 0.143");
+        assert_eq!(DIGITS[Settings::load(d._dir.path().join("settings"), PathBuf::new()).digits].0, "2 decimal places");
+    }
+
+    #[test]
+    fn changing_the_notes_folder() {
+        let mut d = desk(&[("old.md", "stays")]);
+        let home = d._dir.path().to_owned();
+        d.keys("^oold<Enter>more ");
+        d.app.run(Command::Folder);
+        assert!(d.draw().contains("notes"));
+        d.keys("^u~/School/Notes<Enter>");
+        assert!(d.app.popup.is_none(), "{}", d.draw());
+        // What was being written is saved where it was, and nothing moves.
+        assert!(d.read("old.md").contains("more"));
+        assert_eq!(d.app.library.root, home.join("School/Notes"));
+        assert_eq!(d.app.library.notes.len(), 0);
+        d.app.home = false;
+        d.keys("new here^s");
+        assert_eq!(fs::read_dir(home.join("School/Notes")).unwrap().count(), 1);
+        assert_eq!(d.files(), ["old"]);
+        let settings = Settings::load(home.join("settings"), home.clone());
+        assert_eq!(settings.notes, Some(home.join("School/Notes")));
+        // Not a folder: it says so and keeps asking.
+        d.app.run(Command::Folder);
+        d.keys("^u~/notes/old.md<Enter>");
+        assert!(matches!(&d.app.popup, Some(Popup::Ask(_))) && d.draw().contains("not a folder"), "{}", d.draw());
+        d.keys("<Esc>");
+        assert_eq!(d.app.library.root, home.join("School/Notes"));
+        // And back.
+        d.app.run(Command::Folder);
+        d.keys("^u~/notes<Enter>");
+        assert_eq!(d.app.library.notes.len(), 1);
+        assert!(d.app.ed.text().contains("more"));
     }
 
     #[test]
@@ -2301,7 +2807,7 @@ mod tests {
         let mut d = desk(&[("a/one.md", "first"), ("a/two.md", "other")]);
         d.keys("^otwo<Enter><Right><Right>^b^b^q");
         let (tx, _rx) = channel();
-        let again = App::new(d.root.clone(), None, d.app.state_file.clone(), tx, None).unwrap();
+        let again = App::new(d.root.clone(), None, d.app.state_file.clone(), d.app.settings.clone(), tx, None).unwrap();
         assert_eq!((again.ed.text(), again.ed.cursor(), again.sidebar), ("other", 2, false));
     }
 
@@ -2411,6 +2917,10 @@ mod tests {
                 && matches!(MENUS[m.menu].1[m.item].0, Command::Sleep | Command::PowerOff | Command::Sync
                     | Command::Usb | Command::Wifi | Command::Dimmer | Command::Brighter)
             {
+                d.app.popup = None;
+            }
+            // Nor any folders outside the test's own.
+            if matches!(&d.app.popup, Some(Popup::Ask(Ask { question: Question::Folder, .. }))) {
                 d.app.popup = None;
             }
             d.press(code, mods);

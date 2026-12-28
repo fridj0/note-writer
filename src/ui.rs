@@ -39,7 +39,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         || app.message.is_some()
         || app.script.is_some()
         || app.ed.marking()
-        || app.sum().is_some()
+        || app.asked()
         || matches!(app.popup, Some(Popup::Find(_) | Popup::Menu(_)));
     if bar_needed {
         body.height -= 1;
@@ -357,7 +357,12 @@ fn text(buf: &mut Buffer, area: Rect, app: &mut App) {
         && app.popup.is_none()
         && let Some((row, col)) = app.view.cursor_cell(&app.ed)
     {
-        let cell = &mut buf[(inner.x + col as u16, inner.y + row as u16)];
+        let (x, y) = (inner.x + col as u16, inner.y + row as u16);
+        if let Some(grey) = app.grey() {
+            // The margin is free too.
+            put(buf, x, y, area.right().saturating_sub(x + 1), &grey.replace('\n', " "), theme.style(Slot::Dim, Slot::Back));
+        }
+        let cell = &mut buf[(x, y)];
         cell.set_style(theme.style(Slot::Back, Slot::Amber));
     }
 }
@@ -474,12 +479,14 @@ fn status(buf: &mut Buffer, area: Rect, app: &mut App) {
 
     if let Some(a) = app.sum().filter(|_| app.popup.is_none()) {
         let does = [("Tab", "Add to note")];
-        let whole = a.line();
+        let whole = a.line().replace('\n', " ");
         let fits = whole.width() as u16 + 2 + keys_width(&does) <= right - x;
-        let shown = if fits { whole } else { a.shown() };
-        let end = put(buf, x, y, right - x, &shown, on(Slot::Bright)) + 2;
+        let shown = if fits { whole } else { a.shown().replace('\n', " ") };
+        // The key matters more than the end of a long answer.
+        let room = (right - x).saturating_sub(keys_width(&does) + 2);
+        let end = put(buf, x, y, room, &shown, on(Slot::Bright)) + 2;
         let end = keys(buf, end, y, right, &does, Slot::Panel, theme);
-        let note = a.note.unwrap_or_default();
+        let note = a.note.as_deref().unwrap_or_default();
         if note.width() as u16 <= right.saturating_sub(end) {
             put(buf, end, y, right.saturating_sub(end), note, on(Slot::Amber));
         }
@@ -585,7 +592,7 @@ fn question(buf: &mut Buffer, area: Rect, ask: &Ask, app: &App) {
             ),
         };
         lines.extend([Line::Blank, first, second]);
-        lines.extend(answer.and_then(|a| a.note).map(|n| Line::Text(n.into(), Slot::Amber)));
+        lines.extend(answer.and_then(|a| a.note.clone()).map(|n| Line::Text(n, Slot::Amber)));
     } else if let Some(path) = app.saves_as(ask) {
         let label = Line::Text("It will be saved as".into(), Slot::Dim);
         // If it's too long, the end says more than the start.

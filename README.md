@@ -47,8 +47,11 @@ Format > Subscript and Superscript do the same job without the symbols.
 
 ### Calculator
 
-Type a sum and then `=`, and the answer shows on the bottom line. Tab puts it in the note. If you
-don't want it, just keep typing. All of these work:
+Type a sum, pause, and the answer appears in grey after it. Tab puts it in the note. If you don't
+want it, just keep typing. Nothing grey is ever saved.
+
+Typing `=` asks for the answer yourself. It then shows on the bottom line with how the sum was read,
+and it also works for things that aren't clearly sums, such as a single letter. All of these work:
 
 | What | Such as |
 |---|---|
@@ -59,17 +62,33 @@ don't want it, just keep typing. All of these work:
 | Constants | `pi =`, `Avogadro's number / 2 =`, `speed of light in km/s =` |
 | Chemistry | `molar mass of Ca(OH)₂ =`, `36 g / molar mass of H₂O =` |
 | What a unit is made of | `1 ohm =` is 1 V/A |
-| Equations | Write `x + 3 = 5` on one line, then `x =` on the next |
+| In words | `three meters per second squared =`, `the square root of 144 =`, `average of 4, 8 and 15 =` |
+| Money | `$5 * 3 =` is $15 |
+| Rounding | `1/7 to 20 digits =`, `2/3 to 3 decimal places =` |
+| Algebra | `(x+1)² =`, `factor x² - 4 =`, `derivative of x³ =`, `integral of x^2 from 0 to 3 =` |
+
+It also remembers what you wrote higher up in the same note:
+
+| Lines above | Then | Get |
+|---|---|---|
+| `x + 3 = 5` | `x =` | 2 |
+| `m = 5 kg` and `a = 3 m/s²` | `F = ma =` | 15 N |
+| `F = ma` | `a =` | F/m |
+| `v = u + at`, `u = 5 m/s`, `a = 2 m/s²` and `v = 11 m/s` | `t =` | 3 s |
+| `f(x) = x² + 1` | `f(3) =` | 10 |
 
 For bigger things, open Edit > Calculator (Ctrl+K). It takes the same sums, and whole equations
 such as `x^2 = 4`. Enter works it out, and Enter again puts it in the note.
 
-It uses `qalc`, from the `libqalculate` package, and shows how `qalc` read the sum so you can spot
-a mistake. Three things to know:
+Edit > Digits in answers sets how long answers are, and Edit > Grey answers turns the grey ones on
+or off.
+
+It uses `qalc`, from the `libqalculate` package. Three things to know:
 
 - `log(100)` is 2, as on a school calculator. `qalc` alone gives the natural log, which is `ln`.
 - Angles are in radians unless you say degrees: `sin(30 deg)`.
-- `1/2x` means 1/(2x), and `8/2(2+2)` is 1. Add brackets if you mean something else.
+- Sums go from left to right, so `1/2x` is half of x and `8/2(2+2)` is 16. Write `1/(2x)` if you
+  mean that instead.
 
 It knows about 50 constants by name, mostly from physics and chemistry: the gas, Planck,
 Stefan-Boltzmann and Rydberg constants, the electron, proton and muon mass, the Bohr radius, the
@@ -81,13 +100,21 @@ To copy some text, choose Edit > Start selecting text, move with the arrows, and
 Edit > Paste puts it somewhere else.
 
 You don't need to learn any shortcuts. The menus show them next to each item, for example
-Ctrl+N for a new note and Ctrl+D for subscript.
+Ctrl+N for a new note and Ctrl+D for subscript. A few are only for moving and deleting:
+Ctrl+Left and Ctrl+Right go a word at a time, Ctrl+Up and Ctrl+Down a paragraph at a time, and
+Ctrl+Backspace and Ctrl+Delete delete a word.
+
+View > Colours has 11 sets of colours, including a light one and green and amber screens.
 
 On battery, the bottom line shows the charge left and how many watts the whole laptop is
 using, updated once a minute. A `+` means it is plugged in.
 
-Notes save two seconds after you stop typing. To keep them in another folder, set `NW_DIR`
-to it before starting `nw`. Deleted notes go to `.trash` inside the notes folder.
+Notes save two seconds after you stop typing. To keep them in another folder, choose
+Note > Change the notes folder. Notes you already have stay where they are. Deleted notes go to
+`.trash` inside the notes folder.
+
+Your choices are kept in `~/.config/nw/settings`. If `NW_DIR` is set, that folder is used instead of
+the one chosen in `nw`.
 
 ## GitHub
 
@@ -97,7 +124,8 @@ Do this once, with Wi-Fi on:
 2. Run `gh auth login`. Choose GitHub.com, HTTPS, and yes to signing in to Git. It shows a
    code to type in on your phone or another computer.
 3. In `nw`, choose Backup > Sync with GitHub (F8), which saves a first version on the laptop.
-4. Run `gh repo create notes --private --source ~/notes --remote origin`.
+4. Run `gh repo create notes --private --source ~/notes --remote origin`, with your own folder in
+   place of `~/notes` if you changed it.
 
 From then on F8 uploads your changes and brings in any from elsewhere. Without Wi-Fi it
 saves a version on the laptop, and the next F8 with Wi-Fi uploads it.

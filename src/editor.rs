@@ -136,6 +136,45 @@ impl Editor {
         end
     }
 
+    /// The start of the block of lines `at` is in, or of the one before if it's there already.
+    pub fn block_up(&self, at: usize) -> usize {
+        let mut start = self.line_start(at);
+        let mut found = None;
+        if start < at && !self.is_blank(start) {
+            found = Some(start);
+        }
+        while start > 0 {
+            start = self.line_start(start - 1);
+            match (self.is_blank(start), found) {
+                (true, Some(found)) => return found,
+                (true, None) => {}
+                (false, _) => found = Some(start),
+            }
+        }
+        found.unwrap_or(0)
+    }
+
+    /// The start of the next block of lines, or the end of the text if this is the last.
+    pub fn block_down(&self, at: usize) -> usize {
+        let mut start = self.line_start(at);
+        let mut blank = self.is_blank(start);
+        loop {
+            let end = self.line_end(start);
+            if end == self.text.len() {
+                return end;
+            }
+            start = end + 1;
+            if blank && !self.is_blank(start) {
+                return start;
+            }
+            blank = self.is_blank(start);
+        }
+    }
+
+    fn is_blank(&self, line: usize) -> bool {
+        self.text[line..self.line_end(line)].trim().is_empty()
+    }
+
     /// The characters either side of `at`, if a subscript or superscript joins them.
     fn joined_at(&self, at: usize) -> Option<(char, char)> {
         let before = self.text[..at].chars().next_back()?;
@@ -336,6 +375,25 @@ impl Editor {
                 self.apply(to..self.cursor, "", Kind::Other);
             }
         }
+    }
+
+    pub fn delete_word_right(&mut self) {
+        match self.selection() {
+            Some(r) => self.apply(r, "", Kind::Other),
+            None => {
+                // Stop at the end of the line first, as `delete_word_left` does at the start.
+                let end = self.line_end(self.cursor);
+                let to = if self.cursor == end { self.next(end) } else { self.word_right(self.cursor).min(end) };
+                self.apply(self.cursor..to, "", Kind::Other);
+            }
+        }
+    }
+
+    /// Repeat the cursor's line below it, and go to the end of that.
+    pub fn repeat_line(&mut self) {
+        let line = self.line_start(self.cursor)..self.line_end(self.cursor);
+        let again = format!("\n{}", &self.text[line.clone()]);
+        self.apply(line.end..line.end, &again, Kind::Other);
     }
 
     /// Lower a letter as in `x_n` that was waiting for its word to end.

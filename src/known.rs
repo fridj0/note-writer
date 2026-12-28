@@ -87,6 +87,79 @@ const UNITS: &[(&str, &str)] = &[
     ("decade", "(10 year)"),
     ("century|centuries", "(100 year)"),
     ("millennium|millennia", "(1000 year)"),
+    ("league", "(3 mile)"),
+    ("span", "(9 inch)"),
+    ("cubit", "(18 inch)"),
+    ("pint", "liquid_pint"),
+    ("quart", "liquid_quart"),
+    ("cc", "cm^3"),
+];
+/// Short names of units, where capitals matter: bits, which qalc takes for barns unless it's
+/// told, and others the way they get written.
+const SHORT: &[(&str, &str)] = &[
+    ("lbs", "lb"),
+    ("hrs", "hour"),
+    ("mins", "min"),
+    ("sec", "s"),
+    ("secs", "s"),
+    ("yrs", "year"),
+    ("kgs", "kg"),
+    ("Kg", "kg"),
+    ("KG", "kg"),
+    ("gms", "g"),
+    ("kms", "km"),
+    ("KM", "km"),
+    ("cms", "cm"),
+    ("mms", "mm"),
+    ("mls", "mL"),
+    ("mLs", "mL"),
+    ("ML", "mL"),
+    ("KJ", "kJ"),
+    ("Kj", "kJ"),
+    ("KWh", "kWh"),
+    ("Hrs", "hour"),
+    ("cals", "cal"),
+    ("kcals", "kcal"),
+    ("kb", "kbit"),
+    ("Mb", "Mbit"),
+    ("Gb", "Gbit"),
+    ("Tb", "Tbit"),
+    ("kbps", "(kbit/s)"),
+    ("Mbps", "(Mbit/s)"),
+    ("Gbps", "(Gbit/s)"),
+    ("kBps", "(kB/s)"),
+    ("MBps", "(MB/s)"),
+    ("GBps", "(GB/s)"),
+];
+/// How far light goes in one of these: "lightnanosecond".
+const LIGHT_TIMES: &[(&str, &str)] = &[
+    ("nanosecond", "ns"),
+    ("microsecond", "µs"),
+    ("millisecond", "ms"),
+    ("second", "s"),
+    ("minute", "min"),
+    ("hour", "hour"),
+    ("day", "day"),
+    ("week", "week"),
+    ("month", "month"),
+];
+
+/// Symbols of constants, what to give qalc, and what to say about them. The last part is
+/// whether that's all they could mean: c could be anything.
+const LETTERS: &[(&str, &str, &str, bool)] = &[
+    ("k_B k_b", "boltzmann", "k_B is the Boltzmann constant", true),
+    ("N_A N_a Nₐ", "avogadro", "N_A is the Avogadro constant", true),
+    ("ε₀ ε_0 ε0", "electric_constant", "ε₀ is the electric constant", true),
+    ("μ₀ μ_0 μ0 µ₀ µ_0 µ0", "magnetic_constant", "μ₀ is the magnetic constant", true),
+    ("ħ ℏ", "planck2pi", "ħ is the reduced Planck constant", true),
+    ("mₑ m_e", "electron_mass", "mₑ is the mass of an electron", true),
+    ("mₚ m_p", "proton_mass", "mₚ is the mass of a proton", true),
+    ("mₙ m_n", "neutron_mass", "mₙ is the mass of a neutron", true),
+    ("c", "c", "c is the speed of light", false),
+    ("h", "planck", "h is the Planck constant", false),
+    ("G", "newtonian_constant", "G is the gravitational constant", false),
+    ("R", "gas_constant", "R is the gas constant", false),
+    ("g", "standard_gravity", "g is 9.80665 m/s²", false),
 ];
 
 /// What units are made of. Short names are left out where they often mean something else.
@@ -178,6 +251,43 @@ pub fn named(text: &str, at: usize, in_sum: bool) -> Option<Named> {
     molar_mass(rest)
 }
 
+/// The unit at `at` in `text`, if it's one that qalc has another name for, or none.
+pub fn unit(text: &str, at: usize) -> Option<(usize, String)> {
+    if text[..at].ends_with(|c: char| c.is_alphabetic() || c == '_') {
+        return None;
+    }
+    let rest = &text[at..];
+    let named = UNITS.iter().find_map(|(names, qalc)| {
+        names.split('|').find_map(|name| phrase(rest, name)).map(|len| (len, (*qalc).to_owned()))
+    });
+    let short = || {
+        let word = &rest[..rest.find(|c: char| !c.is_alphanumeric() || script::kind(c).is_some()).unwrap_or(rest.len())];
+        SHORT.iter().find(|(short, _)| *short == word).map(|(short, qalc)| (short.len(), (*qalc).to_owned()))
+    };
+    let light = || {
+        let time = rest.strip_prefix("light").or(rest.strip_prefix("Light"))?;
+        let start = rest.len() - time.trim_start_matches([' ', '-']).len();
+        let (name, short) = LIGHT_TIMES.iter().find(|(name, _)| phrase(&rest[start..], name).is_some())?;
+        Some((start + phrase(&rest[start..], name)?, format!("(c*1 {short})")))
+    };
+    named.or_else(short).or_else(light)
+}
+
+/// The constant that `name` is the symbol of.
+pub fn symbol(name: &str) -> Option<(&'static str, &'static str, bool)> {
+    let (_, qalc, about, sure) = LETTERS.iter().find(|(names, ..)| names.split(' ').any(|n| n == name))?;
+    Some((qalc, about, *sure))
+}
+
+/// What the k of a formula is, if the letters around it say so.
+pub fn either_k(formula: &str) -> Option<(&'static str, &'static str, bool)> {
+    let is = |letters: &[&str]| letters.iter().any(|l| formula.contains(l));
+    if is(&["q", "Q"]) {
+        return Some(("coulombs_constant", "k is Coulomb's constant", false));
+    }
+    is(&["kT", "k T", "k_BT"]).then_some(("boltzmann", "k is the Boltzmann constant", false))
+}
+
 /// Swap names for what qalc calls them. Also returns a note about one of them, and whether
 /// a name was all there was.
 pub fn fill_in(sum: &str) -> (String, Option<&'static str>, bool) {
@@ -197,11 +307,15 @@ pub fn fill_in(sum: &str) -> (String, Option<&'static str>, bool) {
                 at += found.len;
                 continue;
             }
-            let unit = UNITS.iter().find_map(|(names, qalc)| {
-                names.split('|').find_map(|name| phrase(&sum[at..], name)).map(|len| (len, qalc))
-            });
-            if let Some((len, qalc)) = unit {
-                out.push_str(qalc);
+            // The M of "2 M", rather than a million of something.
+            let molar = ["mM", "M"].iter().find(|m| sum[at..].strip_prefix(**m).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')));
+            if let Some(m) = molar && sum[..at].strip_suffix(' ').is_some_and(|b| b.ends_with(|c: char| c.is_ascii_digit())) {
+                out += if *m == "M" { "molar" } else { "millimolar" };
+                at += m.len();
+                continue;
+            }
+            if let Some((len, qalc)) = unit(sum, at) {
+                out.push_str(&qalc);
                 at += len;
                 continue;
             }
