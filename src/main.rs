@@ -1,0 +1,149 @@
+//! nw: a small, low-power note writer for the Linux text console.
+
+mod app;
+mod calc;
+mod console;
+mod editor;
+mod library;
+mod md;
+mod script;
+mod store;
+mod sync;
+mod system;
+mod theme;
+mod ui;
+mod usb;
+mod view;
+
+use std::env;
+use std::io::stdout;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::thread;
+
+use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste};
+use ratatui::crossterm::execute;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+
+use app::{App, Event, State};
+use console::Console;
+
+const HELP: &str = "\
+nw - a small note writer
+
+  nw            start at the home screen
+  nw FILE       open or start a particular file
+
+Notes are kept in ~/notes, or in $NW_DIR if that is set.
+Inside nw, use the arrow keys and Enter to choose things, and Esc for the menus.
+";
+
+fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    let file = args.next();
+    match file.as_ref().and_then(|f| f.to_str()) {
+        Some("-h" | "--help") => {
+            print!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Some("-V" | "--version") => {
+            println!("nw {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Some(f) if f.starts_with('-') => {
+            eprint!("nw doesn't have an option called {f}.\n\n{HELP}");
+            return ExitCode::FAILURE;
+        }
+        _ => {}
+    }
+    match start(file.map(PathBuf::from)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("nw: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn start(file: Option<PathBuf>) -> Result<(), String> {
+    let home = env::home_dir().ok_or("couldn't find your home folder")?;
+    let set = |name: &str| env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let root = set("NW_DIR").unwrap_or_else(|| home.join("notes"));
+    let root = std::path::absolute(root).map_err(|e| e.to_string())?;
+    let state = set("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state")).join("nw/state");
+    let file = file.map(std::path::absolute).transpose().map_err(|e| e.to_string())?;
+
+    let on_console = console::detect();
+    let console = on_console.then(|| Console::start(State::load(&state).font));
+    let (events, inbox) = mpsc::channel();
+    // Open the note before touching the screen, so that any error can be read.
+    let mut app = App::new(root, file, state, events.clone(), console)?;
+
+    let mut terminal = ratatui::try_init().map_err(|e| format!("this needs a terminal ({e})"))?;
+    if !on_console {
+        // Lets pasted text arrive in one piece, instead of as typing.
+        let _ = execute!(stdout(), EnableBracketedPaste);
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| run(&mut app, &mut terminal, events, inbox)));
+    if !on_console {
+        let _ = execute!(stdout(), DisableBracketedPaste);
+    }
+    ratatui::restore();
+    result.unwrap_or_else(|_| {
+        // A bug in nw shouldn't cost any writing.
+        app.save();
+        Err("something went wrong, sorry. Your note was saved first if it could be".into())
+    })
+}
+
+fn run(
+    app: &mut App,
+    terminal: &mut ratatui::DefaultTerminal,
+    events: Sender<Event>,
+    inbox: mpsc::Receiver<Event>,
+) -> Result<(), String> {
+    listen(events).map_err(|e| e.to_string())?;
+    while !app.done {
+        terminal.draw(|frame| ui::draw(frame, app)).map_err(|e| e.to_string())?;
+        // Nothing runs until a key is pressed, a save is due, or the clock changes.
+        let first = match app.sleep_for() {
+            Some(wait) => inbox.recv_timeout(wait),
+            None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match first {
+            Ok(event) => app.handle(event),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => app.handle(Event::Stop),
+        }
+        // Take everything that is waiting before drawing once.
+        while !app.done && let Ok(event) = inbox.try_recv() {
+            app.handle(event);
+        }
+        app.tick();
+    }
+    Ok(())
+}
+
+/// Pass on keys, and requests to stop, from threads that sleep until there is one.
+fn listen(events: Sender<Event>) -> std::io::Result<()> {
+    let mut signals = Signals::new([SIGTERM, SIGHUP, SIGINT])?;
+    let stop = events.clone();
+    thread::spawn(move || {
+        for _ in signals.forever() {
+            let _ = stop.send(Event::Stop);
+        }
+    });
+    thread::spawn(move || {
+        while let Ok(event) = event::read() {
+            if events.send(Event::Term(event)).is_err() {
+                return;
+            }
+        }
+        // The terminal has gone.
+        let _ = events.send(Event::Stop);
+    });
+    Ok(())
+}

@@ -1,0 +1,2281 @@
+//! What nw is doing at any moment, and how keys change it.
+
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::io;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chrono::{Local, Timelike};
+use ratatui::crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use crate::console::Console;
+use crate::editor::{Editor, LineKind, find_all};
+use crate::calc::{self, Answer};
+use crate::library::{Corpus, Library, Note, fuzzy, split_date};
+use crate::script::Script;
+use crate::store::{Document, write_atomic};
+use crate::system::Battery;
+use crate::theme::Theme;
+use crate::view::View;
+use crate::{sync, system, usb};
+
+/// Save this long after typing stops.
+const SAVE_AFTER: Duration = Duration::from_secs(2);
+/// Save at least this often while typing continues, and wait this long after a failure.
+const SAVE_EVERY: Duration = Duration::from_secs(30);
+const MAX_HITS: usize = 200;
+/// How many recent notes the home screen lists.
+const RECENT: usize = 5;
+
+pub enum Event {
+    Term(TermEvent),
+    /// Background work finished, with something to say.
+    Job(Result<String, String>),
+    /// The system asked us to stop.
+    Stop,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Command {
+    NewNote,
+    OpenNote,
+    SearchAll,
+    Find,
+    Sidebar,
+    HideSidebar,
+    TextOnly,
+    Heading,
+    Bold,
+    Italic,
+    Bullets,
+    Numbers,
+    Checkbox,
+    Quote,
+    Superscript,
+    Subscript,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    Mark,
+    Calculator,
+    Save,
+    Rename,
+    Move,
+    NewClass,
+    Trash,
+    Sync,
+    Usb,
+    Smaller,
+    Bigger,
+    Dimmer,
+    Brighter,
+    Wifi,
+    Sleep,
+    PowerOff,
+    Menu,
+    Home,
+    Quit,
+}
+
+type MenuItem = (Command, &'static str, &'static str);
+
+/// The menus along the top. Each line is what it does, its name, and its key.
+pub const MENUS: &[(&str, &[MenuItem])] = &[
+    ("Note", &[
+        (Command::NewNote, "New note", "Ctrl+N"),
+        (Command::OpenNote, "Open a note", "Ctrl+O"),
+        (Command::SearchAll, "Search all notes", "Ctrl+G"),
+        (Command::Save, "Save now", "Ctrl+S"),
+        (Command::Rename, "Rename", "Ctrl+R"),
+        (Command::Move, "Move to another class", ""),
+        (Command::Trash, "Move to the trash", ""),
+        (Command::NewClass, "New class", ""),
+        (Command::Home, "Home screen", "F2"),
+        (Command::Quit, "Quit", "Ctrl+Q"),
+    ]),
+    ("Edit", &[
+        (Command::Undo, "Undo", "Ctrl+Z"),
+        (Command::Redo, "Redo", "Ctrl+Y"),
+        (Command::Mark, "Start selecting text", "Ctrl+Space"),
+        (Command::SelectAll, "Select everything", "Ctrl+A"),
+        (Command::Copy, "Copy", "Ctrl+C"),
+        (Command::Cut, "Cut", "Ctrl+X"),
+        (Command::Paste, "Paste", "Ctrl+V"),
+        (Command::Find, "Find in this note", "Ctrl+F"),
+        (Command::Calculator, "Calculator", "Ctrl+K"),
+    ]),
+    ("Format", &[
+        (Command::Heading, "Heading (repeat for smaller)", ""),
+        (Command::Bold, "Bold", ""),
+        (Command::Italic, "Italic", ""),
+        (Command::Superscript, "Superscript: x², or type x^2", "Ctrl+U"),
+        (Command::Subscript, "Subscript: H₂O, or type H_2O", "Ctrl+D"),
+        (Command::Bullets, "Bullet list", ""),
+        (Command::Numbers, "Numbered list", ""),
+        (Command::Checkbox, "Add or tick a checkbox", "Ctrl+T"),
+        (Command::Quote, "Quote", ""),
+    ]),
+    ("View", &[
+        (Command::Sidebar, "Go to the sidebar", "Ctrl+B"),
+        (Command::HideSidebar, "Hide the sidebar", ""),
+        (Command::TextOnly, "Hide everything but the text", "Ctrl+E"),
+        (Command::Bigger, "Bigger text", "F4"),
+        (Command::Smaller, "Smaller text", "F3"),
+    ]),
+    ("Backup", &[
+        (Command::Usb, "Copy notes to a USB stick", "F9"),
+        (Command::Sync, "Sync with GitHub", "F8"),
+    ]),
+    ("Laptop", &[
+        (Command::Brighter, "Brighter screen", "F6"),
+        (Command::Dimmer, "Dimmer screen", "F5"),
+        (Command::Wifi, "Turn Wi-Fi on or off", "F7"),
+        (Command::Sleep, "Sleep", ""),
+        (Command::PowerOff, "Shut down", ""),
+    ]),
+];
+
+/// What a class is being chosen for.
+#[derive(Clone)]
+pub enum Purpose {
+    NewNote,
+    Move(PathBuf),
+}
+
+#[derive(Clone)]
+pub enum Pick {
+    Open(PathBuf, Option<Range<usize>>),
+    Run(Command),
+    CopyTo(usb::Stick),
+    /// Use this class, which may not exist yet. Empty means none.
+    Class(Purpose, String),
+    /// Ask what to call a new class first.
+    NameClass(Purpose),
+}
+
+pub struct Item {
+    pub label: String,
+    pub detail: String,
+    /// The part of `detail` to highlight.
+    pub mark: Range<usize>,
+    pick: Pick,
+}
+
+impl Item {
+    fn new(label: impl Into<String>, detail: impl Into<String>, pick: Pick) -> Item {
+        Item { label: label.into(), detail: detail.into(), mark: 0..0, pick }
+    }
+
+    fn note(note: &Note) -> Item {
+        let (name, date) = split_date(&note.title);
+        let detail = [note.class.as_str(), &date].into_iter().filter(|s| !s.is_empty());
+        Item::new(name, detail.collect::<Vec<_>>().join(" · "), Pick::Open(note.path.clone(), None))
+    }
+}
+
+pub enum Source {
+    Notes,
+    Contents(Corpus),
+    Sticks(Vec<usb::Stick>),
+    /// The classes, starting on the one named.
+    Classes(Purpose, String),
+}
+
+/// A list to choose from, narrowed by typing.
+pub struct Picker {
+    source: Source,
+    pub title: &'static str,
+    pub query: String,
+    pub items: Vec<Item>,
+    pub selected: usize,
+}
+
+pub enum Question {
+    NewNote(String),
+    Rename(PathBuf),
+    /// A new class, and what to do with it once it has a name.
+    NewClass(Option<Purpose>),
+    Trash(PathBuf),
+    RemoveClass(String),
+    PowerOff,
+    /// A sum, and its answer once worked out.
+    Calculator(Option<Answer>),
+}
+
+pub struct Ask {
+    question: Question,
+    pub title: String,
+    /// What to type, or what is being asked.
+    pub text: String,
+    /// What Enter does.
+    pub action: &'static str,
+    pub input: String,
+}
+
+impl Ask {
+    /// Whether it wants an answer typed in, rather than just Enter or Esc.
+    pub fn typed(&self) -> bool {
+        use Question::*;
+        matches!(self.question, NewNote(_) | Rename(_) | NewClass(_) | Calculator(_))
+    }
+
+    /// For the calculator, the answer if there is one yet.
+    pub fn calculator(&self) -> Option<Option<&Answer>> {
+        match &self.question {
+            Question::Calculator(answer) => Some(answer.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// A note without a title is just called by its date.
+    pub fn may_be_empty(&self) -> bool {
+        matches!(self.question, Question::NewNote(_))
+    }
+}
+
+/// Which menu is open, and which line of it is highlighted.
+pub struct Menu {
+    pub menu: usize,
+    pub item: usize,
+}
+
+pub struct Find {
+    pub query: String,
+    /// Where the cursor was, so that typing more letters searches from there again.
+    from: usize,
+    pub hits: Vec<Range<usize>>,
+    pub at: usize,
+}
+
+pub enum Popup {
+    Menu(Menu),
+    Pick(Picker),
+    Ask(Ask),
+    Find(Find),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum SideRow {
+    /// Starts a new note.
+    New,
+    Class(String),
+    /// Index into the library's notes.
+    Note(usize),
+}
+
+/// The answer to a sum just typed in the note.
+struct Sum {
+    /// The revision and cursor position it belongs to.
+    at: (u64, usize),
+    answer: Answer,
+    /// What Tab puts in the note, with a space first if there was one before the "=".
+    text: String,
+}
+
+pub struct Message {
+    pub text: String,
+    pub error: bool,
+}
+
+pub struct App {
+    pub theme: Theme,
+    pub library: Library,
+    pub ed: Editor,
+    pub view: View,
+    pub doc: Document,
+    /// Showing the home screen rather than a note.
+    pub home: bool,
+    pub home_at: usize,
+    pub popup: Option<Popup>,
+    pub script: Option<Script>,
+    pub sidebar: bool,
+    pub side_focus: bool,
+    pub side_at: usize,
+    pub open_classes: HashSet<String>,
+    pub text_only: bool,
+    pub message: Option<Message>,
+    sum: Option<Sum>,
+    /// Jump the screen to the cursor instead of scrolling just enough.
+    pub center: bool,
+    pub done: bool,
+    /// Rows a page up or down should move by.
+    pub page: usize,
+    console: Option<Console>,
+    font: Option<u32>,
+    saved_revision: Option<u64>,
+    first_change: Option<Instant>,
+    last_change: Instant,
+    retry_save: Option<Instant>,
+    quit_anyway: bool,
+    busy: bool,
+    cursors: HashMap<PathBuf, usize>,
+    words: Option<(u64, usize)>,
+    /// Read once a minute, along with the minute it was read.
+    battery: (u32, Option<Battery>),
+    state_file: PathBuf,
+    jobs: Sender<Event>,
+}
+
+/// What was open last time, as "key=value" lines.
+#[derive(Default)]
+pub struct State {
+    pub last: Option<PathBuf>,
+    cursor: usize,
+    pub font: Option<u32>,
+    sidebar: Option<bool>,
+}
+
+impl State {
+    pub fn load(file: &Path) -> State {
+        let mut state = State::default();
+        for line in fs::read_to_string(file).unwrap_or_default().lines() {
+            match line.split_once('=') {
+                Some(("last", v)) => state.last = Some(v.into()),
+                Some(("cursor", v)) => state.cursor = v.parse().unwrap_or(0),
+                Some(("font", v)) => state.font = v.parse().ok(),
+                Some(("sidebar", v)) => state.sidebar = Some(v == "1"),
+                _ => {}
+            }
+        }
+        state
+    }
+}
+
+/// A path as people write it, with ~ for the home folder.
+pub fn place(path: &Path) -> String {
+    match env::home_dir().and_then(|home| Some(path.strip_prefix(home).ok()?.to_owned())) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+fn today() -> String {
+    Local::now().format("%Y-%m-%d").to_string()
+}
+
+impl App {
+    /// Open `file`. Without one, start at the home screen, with the last note or a new one
+    /// for today behind it.
+    pub fn new(
+        root: PathBuf,
+        file: Option<PathBuf>,
+        state_file: PathBuf,
+        jobs: Sender<Event>,
+        console: Option<Console>,
+    ) -> Result<App, String> {
+        let state = State::load(&state_file);
+        let library = Library::open(root);
+        let last = state.last.filter(|p| p.is_file());
+        let cursor = if file.is_none() && last.is_some() { state.cursor } else { 0 };
+        let home = file.is_none();
+        let path = file
+            .or(last)
+            .unwrap_or_else(|| library.new_note("", "", &today()).0);
+        let (doc, text) = Document::open(&path)
+            .map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
+        let mut ed = Editor::new(text);
+        ed.move_to(cursor, false);
+        let (class, _) = library.name_of(&path);
+        Ok(App {
+            theme: Theme { console: console.is_some() },
+            open_classes: HashSet::from([class]),
+            library,
+            saved_revision: Some(ed.revision()),
+            ed,
+            view: View::default(),
+            doc,
+            home,
+            home_at: 0,
+            popup: None,
+            script: None,
+            sidebar: state.sidebar.unwrap_or(true),
+            side_focus: false,
+            side_at: 0,
+            text_only: false,
+            message: None,
+            center: true,
+            done: false,
+            page: 20,
+            console,
+            font: state.font,
+            sum: None,
+            first_change: None,
+            last_change: Instant::now(),
+            retry_save: None,
+            quit_anyway: false,
+            busy: false,
+            cursors: HashMap::new(),
+            words: None,
+            battery: (Local::now().minute(), system::battery()),
+            state_file,
+            jobs,
+        })
+    }
+
+    // --- facts for drawing ---
+
+    pub fn dirty(&self) -> bool {
+        self.saved_revision != Some(self.ed.revision())
+    }
+
+    pub fn words(&mut self) -> usize {
+        let rev = self.ed.revision();
+        match self.words {
+            Some((r, n)) if r == rev => n,
+            _ => {
+                let has_letter = |w: &&str| w.contains(char::is_alphanumeric);
+                let n = self.ed.text().split_whitespace().filter(has_letter).count();
+                self.words = Some((rev, n));
+                n
+            }
+        }
+    }
+
+    /// The answer to the sum before the cursor, if it was just typed.
+    pub fn sum(&self) -> Option<&Answer> {
+        let here = (self.ed.revision(), self.ed.cursor());
+        self.sum.as_ref().filter(|s| s.at == here && !self.home && !self.side_focus).map(|s| &s.answer)
+    }
+
+    pub fn battery(&self) -> Option<&Battery> {
+        self.battery.1.as_ref()
+    }
+
+    pub fn side_rows(&self) -> Vec<SideRow> {
+        let mut rows = vec![SideRow::New];
+        let loose = self.library.in_class("").next().map(|_| String::new());
+        for class in self.library.classes.iter().cloned().chain(loose) {
+            let open = self.open_classes.contains(&class);
+            rows.push(SideRow::Class(class.clone()));
+            if open {
+                let notes = self.library.notes.iter().enumerate();
+                rows.extend(notes.filter(|(_, n)| n.class == class).map(|(i, _)| SideRow::Note(i)));
+            }
+        }
+        rows
+    }
+
+    /// The home screen's choices, each with the heading it goes under.
+    pub fn home_items(&self) -> Vec<(&'static str, Item)> {
+        let mut items = Vec::new();
+        let doc = &self.doc.path;
+        if !self.ed.text().is_empty() || doc.exists() {
+            let (class, title) = self.library.name_of(doc);
+            let name = split_date(&title).0;
+            let detail = if class.is_empty() { name } else { format!("{class} / {name}") };
+            items.push(("", Item::new("Keep writing", detail, Pick::Open(doc.clone(), None))));
+        }
+        items.push(("", Item::new("New note", "", Pick::Run(Command::NewNote))));
+        if !self.library.notes.is_empty() {
+            items.push(("", Item::new("Open a note", "", Pick::Run(Command::OpenNote))));
+            items.push(("", Item::new("Search all notes", "", Pick::Run(Command::SearchAll))));
+        }
+        let recent = self.library.notes.iter().filter(|n| n.path != *doc).take(RECENT);
+        items.extend(recent.map(|n| ("Recent notes", Item::note(n))));
+        items.push(("", Item::new("Quit", "", Pick::Run(Command::Quit))));
+        items
+    }
+
+    /// Where the note being named in `ask` would be kept.
+    pub fn saves_as(&self, ask: &Ask) -> Option<String> {
+        let path = match &ask.question {
+            Question::NewNote(class) => self.library.new_note(class, &ask.input, &today()).0,
+            Question::Rename(from) if !ask.input.trim().is_empty() => {
+                self.library.path_for(&self.library.name_of(from).0, ask.input.trim())
+            }
+            _ => return None,
+        };
+        Some(place(&path))
+    }
+
+    // --- time ---
+
+    fn save_due(&self) -> Option<Instant> {
+        if !self.dirty() {
+            return None;
+        }
+        let first = self.first_change.unwrap_or(self.last_change);
+        let due = (self.last_change + SAVE_AFTER).min(first + SAVE_EVERY);
+        Some(self.retry_save.map_or(due, |r| r.max(due)))
+    }
+
+    /// How long nw can sleep if no key is pressed. `None` means indefinitely.
+    pub fn sleep_for(&self) -> Option<Duration> {
+        let save = self.save_due().map(|d| d.saturating_duration_since(Instant::now()));
+        let clock = (!self.text_only).then(|| {
+            let now = Local::now();
+            let ms = u64::from(now.second()) * 1000 + u64::from(now.timestamp_subsec_millis());
+            Duration::from_millis(60_050 - ms.min(60_000))
+        });
+        save.into_iter().chain(clock).min()
+    }
+
+    pub fn tick(&mut self) {
+        let minute = Local::now().minute();
+        if minute != self.battery.0 && !self.text_only {
+            self.battery = (minute, system::battery());
+        }
+        if self.save_due().is_some_and(|d| d <= Instant::now()) {
+            self.save();
+        }
+    }
+
+    // --- saving and opening ---
+
+    fn say(&mut self, text: impl Into<String>) {
+        self.message = Some(Message { text: text.into(), error: false });
+    }
+
+    fn complain(&mut self, text: impl Into<String>) {
+        self.message = Some(Message { text: text.into(), error: true });
+    }
+
+    /// Save if needed. Returns false, having said why, if it couldn't.
+    pub fn save(&mut self) -> bool {
+        if !self.dirty() {
+            return true;
+        }
+        match self.doc.save(self.ed.text()) {
+            Ok(kept) => {
+                self.saved_revision = Some(self.ed.revision());
+                self.first_change = None;
+                self.retry_save = None;
+                if !self.library.notes.iter().any(|n| n.path == self.doc.path) {
+                    self.library.refresh();
+                }
+                if let Some(copy) = kept {
+                    let name = copy.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    self.complain(format!("This note was also changed elsewhere. Kept that as “{name}”"));
+                    self.library.refresh();
+                }
+                true
+            }
+            Err(e) => {
+                self.retry_save = Some(Instant::now() + SAVE_EVERY);
+                self.complain(format!("Couldn't save: {e}"));
+                false
+            }
+        }
+    }
+
+    fn save_state(&self) {
+        let mut out = format!(
+            "last={}\ncursor={}\nsidebar={}\n",
+            self.doc.path.display(),
+            self.ed.cursor(),
+            u8::from(self.sidebar)
+        );
+        if let Some(font) = self.font {
+            out += &format!("font={font}\n");
+        }
+        // Losing this only means nw forgets which note was open.
+        let _ = write_atomic(&self.state_file, out.as_bytes());
+    }
+
+    /// Switch to another note, saving this one first.
+    fn open(&mut self, path: &Path, select: Option<Range<usize>>) -> bool {
+        if path == self.doc.path {
+            self.show(select);
+            return true;
+        }
+        if !self.save() {
+            return false;
+        }
+        let (doc, text) = match Document::open(path) {
+            Ok(opened) => opened,
+            Err(e) => {
+                self.complain(format!("Couldn't open that note: {e}"));
+                return false;
+            }
+        };
+        self.cursors.insert(self.doc.path.clone(), self.ed.cursor());
+        let clipboard = std::mem::take(&mut self.ed.clipboard);
+        self.ed = Editor::new(text);
+        self.ed.clipboard = clipboard;
+        self.ed.move_to(self.cursors.get(path).copied().unwrap_or(0), false);
+        self.doc = doc;
+        self.saved_revision = Some(self.ed.revision());
+        self.first_change = None;
+        self.script = None;
+        self.words = None;
+        self.view.restart();
+        self.open_classes.insert(self.library.name_of(path).0);
+        self.show(select);
+        self.save_state();
+        true
+    }
+
+    fn show(&mut self, select: Option<Range<usize>>) {
+        self.home = false;
+        self.side_focus = false;
+        self.center = true;
+        if let Some(range) = select {
+            self.ed.move_to(range.end, false);
+        }
+    }
+
+    fn new_note(&mut self, class: &str, typed: &str) {
+        // Saving first means the new note can't be given this one's name.
+        if !self.save() {
+            return;
+        }
+        let (path, text) = self.library.new_note(class, typed, &today());
+        if self.open(&path, None) && !text.is_empty() {
+            self.ed = Editor::new(text);
+            self.ed.move_to(usize::MAX, false);
+            // The title is worth keeping even if nothing else gets typed.
+            self.saved_revision = None;
+            self.save();
+        }
+    }
+
+    /// The class to put a new note in.
+    fn current_class(&self) -> String {
+        if self.side_focus {
+            match self.side_rows().get(self.side_at) {
+                Some(SideRow::Class(c)) => return c.clone(),
+                Some(SideRow::Note(i)) => return self.library.notes[*i].class.clone(),
+                Some(SideRow::New) | None => {}
+            }
+        }
+        self.library.name_of(&self.doc.path).0
+    }
+
+    /// The note to rename, move or trash: the one highlighted in the sidebar, or the open one.
+    fn target(&self) -> PathBuf {
+        match self.side_rows().get(self.side_at) {
+            Some(SideRow::Note(i)) if self.side_focus => self.library.notes[*i].path.clone(),
+            _ => self.doc.path.clone(),
+        }
+    }
+
+    /// Files opened from elsewhere by name aren't nw's to move around.
+    fn is_ours(&mut self, path: &Path) -> bool {
+        let ours = path.starts_with(&self.library.root);
+        if !ours {
+            self.complain("This file isn't in your notes folder, so nw won't move or rename it");
+        }
+        ours
+    }
+
+    /// Save everything and get ready to exit.
+    fn quit(&mut self) {
+        if self.save() || self.quit_anyway {
+            self.save_state();
+            self.done = true;
+        } else {
+            self.quit_anyway = true;
+            if let Some(m) = &mut self.message {
+                m.text += ". Press Ctrl+Q again to quit without saving";
+            }
+        }
+    }
+
+    // --- events ---
+
+    pub fn handle(&mut self, event: Event) {
+        match event {
+            Event::Term(TermEvent::Key(key)) if key.kind != KeyEventKind::Release => self.key(key),
+            Event::Term(TermEvent::Paste(text)) => match &mut self.popup {
+                None if !self.side_focus && !self.home => {
+                    self.ed.insert_str(&text);
+                    self.edited();
+                }
+                None | Some(Popup::Menu(_)) => {}
+                Some(_) => {
+                    for c in text.chars().filter(|c| !c.is_control()) {
+                        self.popup_key(KeyEvent::from(KeyCode::Char(c)));
+                    }
+                }
+            },
+            Event::Term(_) => {}
+            Event::Job(result) => {
+                self.busy = false;
+                match result {
+                    Ok(text) => self.say(text),
+                    Err(text) => self.complain(text),
+                }
+                self.library.refresh();
+                self.side_at = self.side_at.min(self.side_rows().len().saturating_sub(1));
+                self.reload();
+            }
+            Event::Stop => {
+                self.save();
+                self.save_state();
+                self.done = true;
+            }
+        }
+    }
+
+    /// Pick up changes that syncing made to the open note. If there are unsaved edits,
+    /// saving will notice instead, and keep both versions.
+    fn reload(&mut self) {
+        if !self.dirty()
+            && let Ok(Some(text)) = self.doc.changed_on_disk()
+        {
+            self.ed.replace_all(&text);
+            self.saved_revision = Some(self.ed.revision());
+        }
+    }
+
+    fn edited(&mut self) {
+        self.view.forget_column();
+        if self.dirty() {
+            let now = Instant::now();
+            self.last_change = now;
+            self.first_change.get_or_insert(now);
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) {
+        self.message = None;
+        // Tab puts the answer in, and a space leaves it there to use. Anything else drops it.
+        if !matches!(key.code, KeyCode::Tab | KeyCode::Char(' ')) || !key.modifiers.is_empty() {
+            self.sum = None;
+        }
+        if key.code != KeyCode::Char('q') {
+            self.quit_anyway = false;
+        }
+        if self.popup.is_some() {
+            self.popup_key(key);
+        } else if let Some(command) = shortcut(key) {
+            self.run(command);
+        } else if self.home {
+            self.home_key(key);
+        } else if self.side_focus {
+            self.side_key(key);
+        } else {
+            self.text_key(key);
+        }
+    }
+
+    fn text_key(&mut self, key: KeyEvent) {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let before = self.ed.revision();
+        let at = self.ed.cursor();
+        let vertical = |app: &mut App, by: isize| {
+            app.script = None;
+            let to = app.view.move_rows(&app.ed, by);
+            app.ed.move_to(to, shift);
+        };
+        let goal = match key.code {
+            KeyCode::Up => return vertical(self, -1),
+            KeyCode::Down => return vertical(self, 1),
+            KeyCode::PageUp => return vertical(self, -(self.page as isize)),
+            KeyCode::PageDown => return vertical(self, self.page as isize),
+            KeyCode::Left if ctrl || alt => Some(self.ed.word_left(at)),
+            KeyCode::Right if ctrl || alt => Some(self.ed.word_right(at)),
+            KeyCode::Char('b') if alt => Some(self.ed.word_left(at)),
+            KeyCode::Char('f') if alt => Some(self.ed.word_right(at)),
+            KeyCode::Char('<' | ',') if alt => Some(0),
+            KeyCode::Char('>' | '.') if alt => Some(usize::MAX),
+            KeyCode::Home if ctrl => Some(0),
+            KeyCode::End if ctrl => Some(usize::MAX),
+            KeyCode::Home => Some(self.view.row_start(&self.ed)),
+            KeyCode::End => Some(self.view.row_end(&self.ed)),
+            // Without Shift, an arrow first lands on the edge of what was selected.
+            KeyCode::Left => match self.ed.selection() {
+                Some(r) if !shift && !self.ed.marking() => Some(r.start),
+                _ => Some(self.ed.prev(at)),
+            },
+            KeyCode::Right => match self.ed.selection() {
+                Some(r) if !shift && !self.ed.marking() => Some(r.end),
+                _ => Some(self.ed.next(at)),
+            },
+            _ => None,
+        };
+        if let Some(to) = goal {
+            self.script = None;
+            self.view.forget_column();
+            self.ed.move_to(to, shift);
+            return;
+        }
+        match key.code {
+            KeyCode::Char('h' | 'w') if ctrl => self.ed.delete_word_left(),
+            KeyCode::Backspace if ctrl || alt => self.ed.delete_word_left(),
+            KeyCode::Backspace => self.ed.backspace(),
+            KeyCode::Delete => self.ed.delete(),
+            KeyCode::Enter if self.ed.marking() => self.run(Command::Copy),
+            KeyCode::Char('j') if ctrl => self.enter(),
+            KeyCode::Enter => self.enter(),
+            // The console sends Shift+Tab as Alt+Tab.
+            KeyCode::BackTab => self.ed.outdent(),
+            KeyCode::Tab if shift || alt => self.ed.outdent(),
+            KeyCode::Tab => match self.sum().is_some().then(|| self.sum.take()).flatten() {
+                Some(sum) => {
+                    let spaced = self.ed.text()[..at].ends_with(' ');
+                    self.ed.insert_str(if spaced { sum.text.trim_start() } else { &sum.text });
+                }
+                None => self.ed.indent(),
+            },
+            KeyCode::Esc if self.script.is_some() => self.script = None,
+            KeyCode::Esc if self.ed.marking() => self.ed.clear_selection(),
+            KeyCode::Esc => self.run(Command::Menu),
+            KeyCode::Char(c) if !ctrl && !alt => {
+                // "=" is always full size, so that sums still work in superscript.
+                let raised = self.script.filter(|_| c != '=').and_then(|s| s.convert(c));
+                if raised.is_none() {
+                    // Anything without a small form, like a space or capital, ends it.
+                    self.script = None;
+                }
+                let answered = self.sum().is_some();
+                match raised {
+                    Some(raised) => self.ed.insert_char(raised),
+                    None => {
+                        if let Some((script, c)) = self.ed.type_char(c) {
+                            self.say(format!("There's no {} {c}, so this stays as you typed it", script.name()));
+                        }
+                        if c == '=' {
+                            self.work_out_line();
+                        } else if answered && let Some(sum) = &mut self.sum {
+                            sum.at = (self.ed.revision(), self.ed.cursor());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if self.ed.revision() != before {
+            // Erasing back to the "=" brings the answer back.
+            let erased = matches!(key.code, KeyCode::Backspace | KeyCode::Char('h' | 'w')) && self.ed.cursor() < at;
+            if erased && self.ed.text()[self.ed.cursor()..].lines().next().is_none_or(|rest| rest.trim().is_empty()) {
+                self.work_out_line();
+            }
+            self.edited();
+        }
+    }
+
+    /// If the line up to the cursor ends in "=", work out the sum in front of it.
+    fn work_out_line(&mut self) {
+        let at = self.ed.cursor();
+        let start = self.ed.line_start(at);
+        let text = self.ed.text();
+        let Some(line) = text[start..at].trim_end_matches(' ').strip_suffix('=') else { return };
+        if line.ends_with(['=', '<', '>', '!']) {
+            return;
+        }
+        let folder = self.calc_folder();
+        let mut problem = None;
+        let alone = line.trim().trim_start_matches("- ").trim_start_matches("* ");
+        let letter = alone.chars().next().filter(|c| "xyz".contains(*c) && alone.len() == 1);
+        let answer = if let Some(letter) = letter {
+            // "x =" under an equation asks for its answer.
+            let above = text[..start].lines().rev().find(|l| !l.trim().is_empty());
+            let solved = above.and_then(|equation| calc::solve(letter, equation, &folder));
+            solved.and_then(|solved| solved.map_err(|e| problem = Some(e)).ok())
+        } else if let Some(sum) = calc::find(line) {
+            calc::work_out(sum, &folder).map_err(|e| problem = Some(e)).ok().filter(Answer::plain)
+        } else {
+            let found = calc::guesses(line).into_iter().find_map(|sum| calc::work_out(sum, &folder).ok());
+            found.filter(Answer::plain)
+        };
+        if let Some(answer) = answer {
+            let space = if line.ends_with(' ') { " " } else { "" };
+            let text = format!("{space}{}", answer.alone());
+            self.sum = Some(Sum { at: (self.ed.revision(), at), answer, text });
+        } else if let Some(problem) = problem {
+            self.say(format!("Can't work that out: {problem}"));
+        }
+    }
+
+    fn calc_folder(&self) -> PathBuf {
+        self.state_file.with_file_name("qalc")
+    }
+
+    fn calculator_key(&mut self, mut ask: Ask, key: KeyEvent, changed: bool) {
+        let Question::Calculator(answer) = &mut ask.question else { return };
+        if changed {
+            *answer = None;
+        } else if key.code == KeyCode::Enter {
+            if let Some(answer) = answer {
+                self.script = None;
+                self.ed.insert_str(&answer.after(&ask.input));
+                return self.edited();
+            }
+            match calc::work_out(&ask.input, &self.calc_folder()) {
+                Ok(worked) => *answer = Some(worked),
+                Err(e) => self.complain(format!("Can't work that out: {e}")),
+            }
+        }
+        ask.action = if answer.is_some() { "Add to note" } else { "Work it out" };
+        self.popup = Some(Popup::Ask(ask));
+    }
+
+    fn enter(&mut self) {
+        self.script = None;
+        self.ed.enter();
+    }
+
+    fn home_key(&mut self, key: KeyEvent) {
+        let items = self.home_items();
+        let last = items.len() - 1;
+        let at = self.home_at.min(last);
+        self.home_at = match key.code {
+            KeyCode::Up | KeyCode::BackTab => at.checked_sub(1).unwrap_or(last),
+            KeyCode::Down | KeyCode::Tab => if at == last { 0 } else { at + 1 },
+            KeyCode::Home => 0,
+            KeyCode::End => last,
+            KeyCode::Enter => return self.choose(items[at].1.pick.clone()),
+            KeyCode::Esc => return self.run(Command::Menu),
+            _ => at,
+        };
+    }
+
+    fn side_key(&mut self, key: KeyEvent) {
+        let rows = self.side_rows();
+        let row = rows.get(self.side_at).cloned();
+        match key.code {
+            KeyCode::Up => self.side_at = self.side_at.saturating_sub(1),
+            KeyCode::Down => self.side_at = (self.side_at + 1).min(rows.len().saturating_sub(1)),
+            KeyCode::Home => self.side_at = 0,
+            KeyCode::End => self.side_at = rows.len().saturating_sub(1),
+            KeyCode::Esc | KeyCode::Tab => self.side_focus = false,
+            KeyCode::Enter | KeyCode::Right | KeyCode::Left => match row {
+                Some(SideRow::Class(c)) => {
+                    let open = self.open_classes.contains(&c);
+                    if open && key.code != KeyCode::Right {
+                        self.open_classes.remove(&c);
+                    } else if !open && key.code != KeyCode::Left {
+                        self.open_classes.insert(c);
+                    }
+                }
+                Some(SideRow::Note(i)) if key.code == KeyCode::Left => {
+                    let class = self.library.notes[i].class.clone();
+                    self.side_at = rows.iter().position(|r| *r == SideRow::Class(class.clone())).unwrap_or(0);
+                }
+                Some(SideRow::Note(i)) => {
+                    let path = self.library.notes[i].path.clone();
+                    self.open(&path, None);
+                }
+                Some(SideRow::New) if key.code == KeyCode::Enter => self.run(Command::NewNote),
+                Some(SideRow::New) | None => {}
+            },
+            KeyCode::Char('n') => self.run(Command::NewNote),
+            KeyCode::Char('c') => self.run(Command::NewClass),
+            KeyCode::Char('r') if matches!(row, Some(SideRow::Note(_))) => self.run(Command::Rename),
+            KeyCode::Char('m') if matches!(row, Some(SideRow::Note(_))) => self.run(Command::Move),
+            KeyCode::Char('d') | KeyCode::Delete => match row {
+                Some(SideRow::Note(_)) => self.run(Command::Trash),
+                Some(SideRow::Class(c)) if !c.is_empty() => {
+                    if self.library.in_class(&c).next().is_some() {
+                        self.complain(format!("“{c}” still has notes in it"));
+                    } else {
+                        let text = format!("Remove the empty class “{c}”?");
+                        self.ask(Question::RemoveClass(c), "Remove a class", text, "Remove it");
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    // --- commands ---
+
+    pub fn run(&mut self, command: Command) {
+        let before = self.ed.revision();
+        // Anything else works on the open note, so show it.
+        self.home &= works_from_home(command);
+        match command {
+            Command::NewNote => {
+                let class = self.current_class();
+                self.pick(Source::Classes(Purpose::NewNote, class), "New note: which class is it for?");
+            }
+            Command::OpenNote => self.pick(Source::Notes, "Open a note"),
+            Command::SearchAll => {
+                self.save();
+                self.library.refresh();
+                let corpus = Corpus::load(&self.library);
+                self.pick(Source::Contents(corpus), "Search all notes");
+            }
+            Command::Menu => {
+                // With text selected, copying it is the likeliest thing to want.
+                let wanted = if self.ed.selection().is_some() && !self.home { Command::Copy } else { Command::NewNote };
+                let find = |(menu, (_, items)): (usize, &(&str, &[MenuItem]))| {
+                    let item = items.iter().position(|i| i.0 == wanted)?;
+                    Some(Menu { menu, item })
+                };
+                self.popup = MENUS.iter().enumerate().find_map(find).map(Popup::Menu);
+            }
+            Command::Home => {
+                self.save();
+                self.library.refresh();
+                self.home = true;
+                self.home_at = 0;
+                self.side_focus = false;
+                self.text_only = false;
+            }
+            Command::Find => {
+                let query = match self.ed.selected_text() {
+                    Some(s) if !s.contains('\n') => s.to_owned(),
+                    _ => String::new(),
+                };
+                let from = self.ed.selection().map_or(self.ed.cursor(), |r| r.start);
+                self.popup = Some(Popup::Find(Find { query, from, hits: Vec::new(), at: 0 }));
+                self.update_find();
+            }
+            Command::Sidebar => {
+                if self.side_focus {
+                    self.side_focus = false;
+                    self.sidebar = false;
+                } else {
+                    self.text_only = false;
+                    self.sidebar = true;
+                    self.side_focus = true;
+                    self.library.refresh();
+                    self.side_to_current();
+                }
+            }
+            Command::HideSidebar => {
+                self.sidebar = false;
+                self.side_focus = false;
+            }
+            Command::TextOnly => {
+                self.text_only = !self.text_only;
+                self.side_focus = false;
+                if self.text_only {
+                    self.say("Just your writing. Ctrl+E brings everything back, and Esc still opens the menus");
+                }
+            }
+            Command::Heading => self.ed.toggle_line(LineKind::Heading),
+            Command::Bold => self.ed.toggle_around("**"),
+            Command::Italic => self.ed.toggle_around("*"),
+            Command::Bullets => self.ed.toggle_line(LineKind::Bullet),
+            Command::Numbers => self.ed.toggle_line(LineKind::Number),
+            Command::Quote => self.ed.toggle_line(LineKind::Quote),
+            Command::Checkbox => self.ed.toggle_checkbox(),
+            Command::Superscript => self.toggle_script(Script::Super),
+            Command::Subscript => self.toggle_script(Script::Sub),
+            Command::Calculator => {
+                self.side_focus = false;
+                let selected = self.ed.selected_text().filter(|s| !s.trim().contains('\n'));
+                let input = selected.unwrap_or_default().trim().to_owned();
+                self.ask(Question::Calculator(None), "Calculator", "Sum", "Work it out");
+                if let Some(Popup::Ask(ask)) = &mut self.popup {
+                    ask.input = input;
+                }
+            }
+            Command::Undo => {
+                if !self.ed.undo() {
+                    self.say("Nothing to undo");
+                }
+            }
+            Command::Redo => {
+                if !self.ed.redo() {
+                    self.say("Nothing to redo");
+                }
+            }
+            Command::Cut => self.ed.cut(),
+            Command::Copy => {
+                let what = if self.ed.selection().is_some() { "Copied" } else { "Copied this line" };
+                self.ed.copy();
+                self.say(format!("{what}. Ctrl+V pastes it"));
+            }
+            Command::Paste => self.ed.paste(),
+            Command::SelectAll => self.ed.select_all(),
+            Command::Mark => self.ed.toggle_mark(),
+            Command::Save => {
+                if self.save() && self.message.is_none() {
+                    self.say(match self.doc.path.exists() {
+                        true => format!("Saved as {}", place(&self.doc.path)),
+                        false => "Nothing to save yet".to_owned(),
+                    });
+                }
+            }
+            Command::Rename => {
+                let path = self.target();
+                if self.is_ours(&path) {
+                    let title = self.library.name_of(&path).1;
+                    self.ask(Question::Rename(path), "Rename", "Name", "Rename");
+                    if let Some(Popup::Ask(ask)) = &mut self.popup {
+                        ask.input = title;
+                    }
+                }
+            }
+            Command::Move => {
+                let path = self.target();
+                if self.is_ours(&path) {
+                    let class = self.library.name_of(&path).0;
+                    self.pick(Source::Classes(Purpose::Move(path), class), "Move to which class?");
+                }
+            }
+            Command::NewClass => self.ask(Question::NewClass(None), "New class", "Name", "Create"),
+            Command::Trash => {
+                let path = self.target();
+                if self.is_ours(&path) {
+                    let text = format!("Move “{}” to the trash?", self.library.name_of(&path).1);
+                    self.ask(Question::Trash(path), "Move to the trash", text, "Move it");
+                }
+            }
+            Command::Sync => {
+                if self.save() {
+                    let root = self.library.root.clone();
+                    let stamp = Local::now().format("%Y-%m-%d %H:%M").to_string();
+                    self.start_job("Syncing with GitHub…", move || sync::sync(&root, &stamp));
+                }
+            }
+            Command::Usb => self.start_usb(),
+            Command::Smaller | Command::Bigger => match &mut self.console {
+                Some(console) => {
+                    let size = console.resize_font(command == Command::Bigger);
+                    self.font = Some(size);
+                    self.say(format!("Text size {size}"));
+                }
+                None => self.complain("Use your terminal's own setting to change the text size here"),
+            },
+            Command::Dimmer | Command::Brighter => {
+                match system::brightness(command == Command::Brighter) {
+                    Ok(text) => self.say(text),
+                    Err(e) => self.complain(e),
+                }
+            }
+            Command::Wifi => self.start_job("Switching Wi-Fi…", system::toggle_wifi),
+            Command::Sleep => {
+                if self.save()
+                    && let Err(e) = system::suspend()
+                {
+                    self.complain(format!("Couldn't sleep: {e}"));
+                }
+            }
+            Command::PowerOff => {
+                self.ask(Question::PowerOff, "Shut down", "Save and shut down the laptop?", "Shut down");
+            }
+            Command::Quit => self.quit(),
+        }
+        if self.ed.revision() != before {
+            self.edited();
+        }
+    }
+
+    fn toggle_script(&mut self, script: Script) {
+        if !self.ed.script_selection(script) {
+            self.script = if self.script == Some(script) { None } else { Some(script) };
+        }
+    }
+
+    fn start_job(&mut self, doing: &str, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        if self.busy {
+            self.complain("Still working on the last thing");
+            return;
+        }
+        self.busy = true;
+        self.say(doing);
+        let jobs = self.jobs.clone();
+        thread::spawn(move || {
+            let _ = jobs.send(Event::Job(work()));
+        });
+    }
+
+    fn start_usb(&mut self) {
+        if !self.save() {
+            return;
+        }
+        match usb::find() {
+            Err(e) => self.complain(e),
+            Ok(sticks) => match &sticks[..] {
+                [] => self.complain("No USB stick found"),
+                [stick] => self.copy_to(stick.clone()),
+                _ => self.pick(Source::Sticks(sticks), "Copy notes to which stick?"),
+            },
+        }
+    }
+
+    fn copy_to(&mut self, stick: usb::Stick) {
+        let root = self.library.root.clone();
+        let doing = format!("Copying to {}…", stick.name);
+        self.start_job(&doing, move || usb::copy_to(&stick, &root));
+    }
+
+    fn side_to_current(&mut self) {
+        self.open_classes.insert(self.library.name_of(&self.doc.path).0);
+        let is_current =
+            |r: &SideRow| matches!(r, SideRow::Note(i) if self.library.notes[*i].path == self.doc.path);
+        self.side_at = self.side_rows().iter().position(is_current).unwrap_or(0);
+    }
+
+    // --- questions ---
+
+    fn ask(&mut self, question: Question, title: impl Into<String>, text: impl Into<String>, action: &'static str) {
+        let (title, text) = (title.into(), text.into());
+        self.popup = Some(Popup::Ask(Ask { question, title, text, action, input: String::new() }));
+    }
+
+    /// Give a note another class or title.
+    fn relocate(&mut self, from: &Path, class: &str, title: &str) -> io::Result<()> {
+        let current = from == self.doc.path;
+        if current && !self.save() {
+            return Ok(());
+        }
+        let to = self.library.rename(from, class, title)?;
+        if let Some(cursor) = self.cursors.remove(from) {
+            self.cursors.insert(to.clone(), cursor);
+        }
+        let (class, title) = self.library.name_of(&to);
+        self.open_classes.insert(class.clone());
+        self.library.refresh();
+        if current {
+            self.doc.path = to.clone();
+            self.save_state();
+        }
+        // Keep the sidebar on the note it was on.
+        let is_it = |r: &SideRow| matches!(r, SideRow::Note(i) if self.library.notes[*i].path == to);
+        self.side_at = self.side_rows().iter().position(is_it).unwrap_or(0);
+        let class = if class.is_empty() { "No class".to_owned() } else { class };
+        self.say(format!("Now in {class}, called “{title}”"));
+        Ok(())
+    }
+
+    fn answer(&mut self, ask: &Ask) -> io::Result<()> {
+        match &ask.question {
+            Question::NewNote(class) => self.new_note(class, &ask.input),
+            Question::Rename(from) => {
+                let class = self.library.name_of(from).0;
+                self.relocate(from, &class, &ask.input)?;
+            }
+            Question::NewClass(Some(purpose)) if !ask.input.trim().is_empty() => {
+                self.choose(Pick::Class(purpose.clone(), ask.input.trim().to_owned()));
+            }
+            Question::NewClass(_) => {
+                let name = self.library.create_class(&ask.input)?;
+                self.library.refresh();
+                self.open_classes.insert(name.clone());
+                let row = SideRow::Class(name);
+                self.home = false;
+                self.text_only = false;
+                self.sidebar = true;
+                self.side_focus = true;
+                self.side_at = self.side_rows().iter().position(|r| *r == row).unwrap_or(0);
+            }
+            // It has its own keys.
+            Question::Calculator(_) => {}
+            Question::Trash(path) => {
+                let current = *path == self.doc.path;
+                if current && !self.save() {
+                    return Ok(());
+                }
+                if path.exists() {
+                    self.library.trash(path)?;
+                }
+                self.library.refresh();
+                if current {
+                    let class = self.library.name_of(path).0;
+                    let next = self.library.in_class(&class).next().or(self.library.notes.first());
+                    let next = match next {
+                        Some(n) => n.path.clone(),
+                        None => self.library.new_note(&class, "", &today()).0,
+                    };
+                    if next == *path {
+                        // Trashed today's only note: start it again, empty.
+                        self.doc.path = self.library.root.join(".none");
+                    }
+                    self.open(&next, None);
+                }
+                self.side_at = self.side_at.min(self.side_rows().len().saturating_sub(1));
+                self.say("Moved to the trash (the .trash folder in your notes)");
+            }
+            Question::RemoveClass(class) => {
+                self.library.remove_class(class)?;
+                self.library.refresh();
+                self.side_at = self.side_at.saturating_sub(1);
+            }
+            Question::PowerOff => {
+                if self.save() {
+                    self.save_state();
+                    if let Err(e) = system::power_off() {
+                        self.complain(format!("Couldn't shut down: {e}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // --- popups ---
+
+    fn popup_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(mut popup) = self.popup.take() else { return };
+        if let Popup::Menu(menu) = popup {
+            return self.menu_key(menu, key);
+        }
+        if ctrl && key.code == KeyCode::Char('q') {
+            return self.quit();
+        }
+        if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
+            return;
+        }
+        let input = match &mut popup {
+            Popup::Pick(p) => Some(&mut p.query),
+            Popup::Ask(a) if a.typed() => Some(&mut a.input),
+            Popup::Ask(_) | Popup::Menu(_) => None,
+            Popup::Find(f) => Some(&mut f.query),
+        };
+        let changed = input.is_some_and(|text| edit_line(text, key));
+        match popup {
+            Popup::Menu(_) => {}
+            Popup::Ask(ask) if ask.calculator().is_some() => self.calculator_key(ask, key, changed),
+            Popup::Ask(ask) => {
+                if key.code == KeyCode::Enter {
+                    let Err(e) = self.answer(&ask) else { return };
+                    self.complain(format!("Couldn't do that: {e}"));
+                }
+                self.popup = Some(Popup::Ask(ask));
+            }
+            Popup::Pick(mut p) => {
+                let last = p.items.len().saturating_sub(1);
+                match key.code {
+                    KeyCode::Enter => {
+                        if let Some(item) = p.items.get(p.selected) {
+                            return self.choose(item.pick.clone());
+                        }
+                    }
+                    KeyCode::Up => p.selected = p.selected.checked_sub(1).unwrap_or(last),
+                    KeyCode::Down | KeyCode::Tab => {
+                        p.selected = if p.selected == last { 0 } else { p.selected + 1 }
+                    }
+                    KeyCode::PageUp => p.selected = p.selected.saturating_sub(10),
+                    KeyCode::PageDown => p.selected = (p.selected + 10).min(last),
+                    _ if changed => self.fill(&mut p),
+                    _ => {}
+                }
+                self.popup = Some(Popup::Pick(p));
+            }
+            Popup::Find(mut f) => {
+                let n = f.hits.len();
+                let next = matches!(key.code, KeyCode::Enter | KeyCode::Down)
+                    || (ctrl && key.code == KeyCode::Char('f'));
+                if next && n > 0 {
+                    f.at = (f.at + 1) % n;
+                } else if key.code == KeyCode::Up && n > 0 {
+                    f.at = (f.at + n - 1) % n;
+                }
+                self.popup = Some(Popup::Find(f));
+                if changed {
+                    self.update_find();
+                } else {
+                    self.go_to_hit();
+                }
+            }
+        }
+    }
+
+    fn menu_key(&mut self, mut menu: Menu, key: KeyEvent) {
+        let items = MENUS[menu.menu].1;
+        let (last_menu, last) = (MENUS.len() - 1, items.len() - 1);
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Left | KeyCode::BackTab => {
+                menu = Menu { menu: menu.menu.checked_sub(1).unwrap_or(last_menu), item: 0 };
+            }
+            KeyCode::Right | KeyCode::Tab => {
+                menu = Menu { menu: if menu.menu == last_menu { 0 } else { menu.menu + 1 }, item: 0 };
+            }
+            KeyCode::Up => menu.item = menu.item.checked_sub(1).unwrap_or(last),
+            KeyCode::Down => menu.item = if menu.item == last { 0 } else { menu.item + 1 },
+            KeyCode::Home => menu.item = 0,
+            KeyCode::End => menu.item = last,
+            KeyCode::Enter => {
+                let command = items[menu.item].0;
+                self.run(command);
+                // These usually take a few presses to get right.
+                if !matches!(command, Command::Bigger | Command::Smaller | Command::Brighter | Command::Dimmer) {
+                    return;
+                }
+            }
+            _ => match shortcut(key) {
+                Some(Command::Menu) => return,
+                Some(command) => return self.run(command),
+                None => {}
+            },
+        }
+        self.popup = Some(Popup::Menu(menu));
+    }
+
+    fn update_find(&mut self) {
+        if let Some(Popup::Find(f)) = &mut self.popup {
+            f.hits = find_all(self.ed.text(), &f.query);
+            f.at = f.hits.iter().position(|h| h.start >= f.from).unwrap_or(0);
+        }
+        self.go_to_hit();
+    }
+
+    fn go_to_hit(&mut self) {
+        if let Some(Popup::Find(f)) = &self.popup
+            && let Some(hit) = f.hits.get(f.at)
+        {
+            self.ed.clear_selection();
+            self.ed.move_to(hit.end, false);
+            self.view.forget_column();
+        }
+    }
+
+    fn pick(&mut self, source: Source, title: &'static str) {
+        if matches!(source, Source::Notes) {
+            self.library.refresh();
+        }
+        let mut p = Picker { source, title, query: String::new(), items: Vec::new(), selected: 0 };
+        self.fill(&mut p);
+        self.popup = Some(Popup::Pick(p));
+    }
+
+    /// Fill in the choices that match what has been typed.
+    fn fill(&self, p: &mut Picker) {
+        p.selected = 0;
+        let mut scored: Vec<(i32, Item)> = Vec::new();
+        let mut add = |name: &str, item: Item| {
+            if let Some(score) = fuzzy(&p.query, name) {
+                // An empty query keeps the original order.
+                scored.push((if p.query.is_empty() { 0 } else { score }, item));
+            }
+        };
+        match &p.source {
+            Source::Notes => {
+                for note in &self.library.notes {
+                    add(&note.full_name(), Item::note(note));
+                }
+            }
+            Source::Sticks(sticks) => {
+                for stick in sticks {
+                    add(&stick.name, Item::new(&stick.name, "", Pick::CopyTo(stick.clone())));
+                }
+            }
+            Source::Classes(purpose, _) => {
+                for class in &self.library.classes {
+                    let count = match self.library.in_class(class).count() {
+                        1 => "1 note".to_owned(),
+                        n => format!("{n} notes"),
+                    };
+                    add(class, Item::new(class, count, Pick::Class(purpose.clone(), class.clone())));
+                }
+                add("No class", Item::new("No class", "", Pick::Class(purpose.clone(), String::new())));
+            }
+            Source::Contents(corpus) => {
+                // One letter would match nearly every line.
+                if p.query.trim().chars().count() < 2 {
+                    p.items.clear();
+                    return;
+                }
+                p.items = corpus
+                    .search(p.query.trim(), MAX_HITS)
+                    .into_iter()
+                    .map(|hit| Item {
+                        label: hit.name,
+                        detail: hit.line,
+                        mark: hit.at,
+                        pick: Pick::Open(hit.path, Some(hit.range)),
+                    })
+                    .collect();
+                return;
+            }
+        }
+        scored.sort_by_key(|(score, _)| -score);
+        p.items = scored.into_iter().map(|(_, item)| item).collect();
+        if let Source::Classes(purpose, start) = &p.source {
+            let typed = p.query.trim();
+            let classes = &self.library.classes;
+            if typed.is_empty() {
+                // "No class" comes straight after the classes.
+                p.selected = classes.iter().position(|c| c == start).unwrap_or(classes.len());
+                p.items.push(Item::new("+ New class…", "", Pick::NameClass(purpose.clone())));
+            } else if !classes.iter().any(|c| c.to_lowercase() == typed.to_lowercase()) {
+                let pick = Pick::Class(purpose.clone(), typed.to_owned());
+                p.items.push(Item::new(format!("+ New class “{typed}”"), "", pick));
+            }
+        }
+    }
+
+    pub fn searching_contents(p: &Picker) -> bool {
+        matches!(p.source, Source::Contents(_))
+    }
+
+    pub fn choosing_class(p: &Picker) -> bool {
+        matches!(p.source, Source::Classes(..))
+    }
+
+    fn choose(&mut self, pick: Pick) {
+        match pick {
+            Pick::Open(path, range) => {
+                self.open(&path, range);
+            }
+            Pick::Run(command) => self.run(command),
+            Pick::CopyTo(stick) => self.copy_to(stick),
+            Pick::NameClass(purpose) => {
+                self.ask(Question::NewClass(Some(purpose)), "New class", "Name", "Next");
+            }
+            Pick::Class(Purpose::NewNote, class) => {
+                let place = if class.is_empty() { String::new() } else { format!(" in {class}") };
+                self.ask(Question::NewNote(class), format!("New note{place}"), "Title", "Create");
+            }
+            Pick::Class(Purpose::Move(path), class) => {
+                let title = self.library.name_of(&path).1;
+                if let Err(e) = self.relocate(&path, &class, &title) {
+                    self.complain(format!("Couldn't move it: {e}"));
+                }
+            }
+        }
+    }
+}
+
+/// Apply a key to a one-line input. Returns whether it changed.
+fn edit_line(text: &mut String, key: KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char('h' | 'w') if ctrl => {
+            let kept = text.trim_end();
+            let cut = kept.rfind([' ', '/']).map_or(0, |i| i + 1);
+            text.truncate(cut);
+        }
+        KeyCode::Char('u') if ctrl => text.clear(),
+        KeyCode::Backspace => drop(text.pop()),
+        KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => text.push(c),
+        _ => return false,
+    }
+    true
+}
+
+fn works_from_home(command: Command) -> bool {
+    use Command::*;
+    matches!(command, NewNote | OpenNote | SearchAll | NewClass | Save | Sync | Usb | Smaller | Bigger
+        | Dimmer | Brighter | Wifi | Sleep | PowerOff | Menu | Home | Quit)
+}
+
+fn shortcut(key: KeyEvent) -> Option<Command> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    Some(match key.code {
+        KeyCode::F(1) => Command::Menu,
+        KeyCode::F(2) => Command::Home,
+        KeyCode::F(3) => Command::Smaller,
+        KeyCode::F(4) => Command::Bigger,
+        KeyCode::F(5) => Command::Dimmer,
+        KeyCode::F(6) => Command::Brighter,
+        KeyCode::F(7) => Command::Wifi,
+        KeyCode::F(8) => Command::Sync,
+        KeyCode::F(9) => Command::Usb,
+        KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
+            ' ' | '@' => Command::Mark,
+            'a' => Command::SelectAll,
+            'b' => Command::Sidebar,
+            'c' => Command::Copy,
+            'd' => Command::Subscript,
+            'e' => Command::TextOnly,
+            'f' => Command::Find,
+            'g' => Command::SearchAll,
+            'k' => Command::Calculator,
+            'n' => Command::NewNote,
+            'o' => Command::OpenNote,
+            'p' => Command::Menu,
+            'q' => Command::Quit,
+            'r' => Command::Rename,
+            's' => Command::Save,
+            't' => Command::Checkbox,
+            'u' => Command::Superscript,
+            'v' => Command::Paste,
+            'x' => Command::Cut,
+            'y' => Command::Redo,
+            'z' => Command::Undo,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::sync::mpsc::{Receiver, channel};
+
+    struct Desk {
+        app: App,
+        screen: Terminal<TestBackend>,
+        root: PathBuf,
+        jobs: Receiver<Event>,
+        _dir: tempfile::TempDir,
+    }
+
+    /// A desk with the note open rather than the home screen.
+    fn desk(files: &[(&str, &str)]) -> Desk {
+        let mut d = home_desk(files);
+        d.app.home = false;
+        d.draw();
+        d
+    }
+
+    fn home_desk(files: &[(&str, &str)]) -> Desk {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("notes");
+        for (path, text) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let (tx, jobs) = channel();
+        let app = App::new(root.clone(), None, dir.path().join("state"), tx, None).unwrap();
+        let screen = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        let mut desk = Desk { app, screen, root, jobs, _dir: dir };
+        desk.draw();
+        desk
+    }
+
+    impl Desk {
+        fn draw(&mut self) -> String {
+            self.screen.draw(|f| crate::ui::draw(f, &mut self.app)).unwrap();
+            let buf = self.screen.backend().buffer();
+            let width = buf.area.width as usize;
+            let cells: Vec<&str> = buf.content().iter().map(|c| c.symbol()).collect();
+            cells.chunks(width).map(|row| row.concat() + "\n").collect()
+        }
+
+        fn press(&mut self, code: KeyCode, mods: KeyModifiers) {
+            self.app.handle(Event::Term(TermEvent::Key(KeyEvent::new(code, mods))));
+            self.draw();
+        }
+
+        /// Keys by name, such as "^s" for Ctrl+S or "<Enter>"; anything else is typed.
+        fn keys(&mut self, keys: &str) {
+            let mut rest = keys;
+            while let Some(c) = rest.chars().next() {
+                if let Some((name, after)) = rest.strip_prefix('<').and_then(|r| r.split_once('>')) {
+                    let code = match name {
+                        "Enter" => KeyCode::Enter,
+                        "Esc" => KeyCode::Esc,
+                        "Up" => KeyCode::Up,
+                        "Down" => KeyCode::Down,
+                        "Left" => KeyCode::Left,
+                        "Right" => KeyCode::Right,
+                        "Home" => KeyCode::Home,
+                        "End" => KeyCode::End,
+                        "Tab" => KeyCode::Tab,
+                        "Back" => KeyCode::Backspace,
+                        f => KeyCode::F(f[1..].parse().unwrap()),
+                    };
+                    self.press(code, KeyModifiers::NONE);
+                    rest = after;
+                } else if c == '^' {
+                    let key = rest[1..].chars().next().unwrap();
+                    self.press(KeyCode::Char(key), KeyModifiers::CONTROL);
+                    rest = &rest[1 + key.len_utf8()..];
+                } else {
+                    self.press(KeyCode::Char(c), KeyModifiers::NONE);
+                    rest = &rest[c.len_utf8()..];
+                }
+            }
+        }
+
+        fn files(&self) -> Vec<String> {
+            let lib = Library::open(self.root.clone());
+            let mut names: Vec<_> = lib.notes.iter().map(|n| n.full_name()).collect();
+            names.sort();
+            names
+        }
+
+        fn read(&self, name: &str) -> String {
+            fs::read_to_string(self.root.join(name)).unwrap()
+        }
+    }
+
+    #[test]
+    fn first_run_starts_a_dated_note_and_saves_it() {
+        let mut d = desk(&[]);
+        assert!(d.draw().contains("Start typing. Press Esc"));
+        assert_eq!(d.files(), [""; 0]);
+        d.keys("hello");
+        assert!(d.app.dirty() && d.app.sleep_for().unwrap() <= SAVE_AFTER);
+        assert!(d.draw().contains("editing"));
+        d.app.tick();
+        assert!(d.app.dirty(), "saved too early");
+        d.app.last_change -= SAVE_AFTER;
+        d.app.tick();
+        assert!(!d.app.dirty());
+        assert_eq!(d.files(), [today()]);
+        let screen = d.draw();
+        assert!(screen.contains("saved") && screen.contains("1 word "), "{screen}");
+    }
+
+    #[test]
+    fn long_typing_still_saves() {
+        let mut d = desk(&[]);
+        d.keys("a");
+        d.app.first_change = Some(Instant::now() - SAVE_EVERY);
+        d.app.last_change = Instant::now();
+        d.app.tick();
+        assert!(!d.app.dirty());
+    }
+
+    #[test]
+    fn scripts() {
+        let mut d = desk(&[]);
+        d.keys("H^d2O and x^u2 y 10^u-3<Enter>4");
+        assert_eq!(d.app.ed.text(), "H₂O and x² y 10⁻³\n4");
+        d.keys("^d1<Up>2");
+        assert_eq!(d.app.ed.text(), "H₂2O and x² y 10⁻³\n4₁");
+    }
+
+    #[test]
+    fn scripts_typed_like_latex() {
+        let mut d = desk(&[]);
+        // "<" and "^" are special in these tests, so type the characters directly.
+        let mut write = |s: &str| s.chars().for_each(|c| d.app.key(KeyEvent::from(KeyCode::Char(c))));
+        write("Cr_2O_7^{2+} x_n");
+        d.keys("<Enter>");
+        assert_eq!(d.app.ed.text(), "Cr₂O₇²⁺ xₙ\n");
+        "T_{C}".chars().for_each(|c| d.app.key(KeyEvent::from(KeyCode::Char(c))));
+        assert_eq!(d.app.ed.text(), "Cr₂O₇²⁺ xₙ\nT_{C}");
+        let screen = d.draw();
+        assert!(screen.contains("There's no subscript C, so this stays as you typed it"), "{screen}");
+    }
+
+    fn has_qalc() -> bool {
+        let found = std::process::Command::new("qalc").arg("--version").output().is_ok();
+        if !found {
+            eprintln!("skipped: qalc isn't installed");
+        }
+        found
+    }
+
+    #[test]
+    fn sums_typed_in_a_note() {
+        if !has_qalc() {
+            return;
+        }
+        let mut d = desk(&[]);
+        d.keys("so it is sqrt(69420) =");
+        assert!(d.draw().contains("sqrt(69420) = 263.4767542   Tab  Add to note"), "{}", d.draw());
+        d.keys("<Tab>");
+        assert_eq!(d.app.ed.text(), "so it is sqrt(69420) = 263.4767542");
+        assert!(!d.draw().contains("Add to"));
+        // Undo takes just the answer away.
+        d.keys("^z");
+        assert_eq!(d.app.ed.text(), "so it is sqrt(69420) =");
+        // It still works after a space, and with the bars hidden.
+        d.keys("^e<Enter>5+5= ");
+        assert!(d.draw().contains("5 + 5 = 10"));
+        d.keys("<Tab><Enter>");
+        assert!(d.app.ed.text().ends_with("5+5= 10\n"));
+        // Typing on, moving away or opening something else drops it, and Tab indents as usual.
+        for dropped in ["6*7=x", "6*7=<Left>", "6*7=^k<Esc>", "6*7=^s", "x=", "about 5="] {
+            d.keys(dropped);
+            assert!(d.app.sum().is_none(), "{dropped}");
+            d.keys("<End><Tab>");
+            assert!(d.app.ed.text().ends_with("  "), "{dropped}");
+            d.keys("<Enter>");
+        }
+        // In degrees or radians?
+        d.keys("sin(30)=");
+        assert!(d.draw().contains("For degrees: sin(30 deg)"), "{}", d.draw());
+    }
+
+    #[test]
+    fn sums_the_way_people_write_them() {
+        if !has_qalc() {
+            return;
+        }
+        for (typed, wanted) in [
+            // A space before the answer only if there's one before the "=".
+            ("2+3=", "2+3=5"),
+            ("2 + 3 =", "2 + 3 = 5"),
+            ("3^2 =", "3² = 9"),
+            ("5^2^3 =", "5^2^3 = 390625"),
+            ("4**3 =", "4**3 = 64"),
+            ("pi =", "pi = 3.141592654"),
+            ("run: 5km in miles =", "run: 5km in miles = 3.106855961 mi"),
+            ("1.5 as a fraction =", "1.5 as a fraction = 1 + 1/2"),
+            ("5 cm x 3 cm =", "5 cm x 3 cm = 15 cm²"),
+            ("Avogadro's number =", "Avogadro's number = 6.02214076 × 10²³ mol⁻¹"),
+            // "x =" solves the equation above it.
+            ("x+3 = 5|x =", "x+3 = 5\nx = 2"),
+            ("x^2 = 4||x =", "x² = 4\n\nx = 2 or -2"),
+            ("Q1: 2^x + log(x) = 3|x=", "Q1: 2ˣ + log(x) = 3\nx=1.497990825"),
+            ("y = 2x + 1|x =", "y = 2x + 1\nx = 0.5y - 0.5"),
+        ] {
+            let mut d = desk(&[]);
+            for c in typed.chars() {
+                let code = if c == '|' { KeyCode::Enter } else { KeyCode::Char(c) };
+                d.app.key(KeyEvent::from(code));
+            }
+            d.keys("<Tab>");
+            assert_eq!(d.app.ed.text(), wanted);
+        }
+        for quiet in ["5 people in class =", "9/10 in maths =", "P*V = 3x|x =", "f(x) = 2x|x =", "a == b ="] {
+            let mut d = desk(&[]);
+            d.keys(&quiet.replace('|', "<Enter>"));
+            assert!(d.app.sum().is_none() && d.app.message.is_none(), "{quiet}");
+        }
+        let mut d = desk(&[]);
+        d.keys("1/0=");
+        assert!(d.draw().contains("Can't work that out: Division by zero"), "{}", d.draw());
+        // Typing past the "=" and erasing back to it brings the answer back.
+        d.keys("<Enter>5+5= x<Back>");
+        assert!(d.draw().contains("5 + 5 = 10"));
+        d.keys("<Back><Back><Back>");
+        assert!(d.app.sum().is_none());
+        // "=" is full size and ends superscript.
+        d.keys("<Enter>3^u2=");
+        assert!(d.draw().contains("3² = 9") && d.app.script.is_none(), "{}", d.draw());
+    }
+
+    #[test]
+    fn the_calculator_box() {
+        if !has_qalc() {
+            return;
+        }
+        let mut d = desk(&[]);
+        d.keys("Run: ^k");
+        assert!(d.draw().contains("Such as sqrt(69420)"));
+        d.keys("5 km to miles<Enter>");
+        let screen = d.draw();
+        assert!(screen.contains("= 3.106855961 mi") && screen.contains("Read as 5 kilometers"), "{screen}");
+        assert!(screen.contains("Add to note"), "{screen}");
+        // Changing the sum clears the answer.
+        d.keys("<Back>");
+        assert!(!d.draw().contains("3.106855961") && d.draw().contains("Work it out"));
+        d.keys("s<Enter><Enter>");
+        assert_eq!(d.app.ed.text(), "Run: 5 km to miles = 3.106855961 mi");
+        assert!(d.app.popup.is_none());
+        // It starts with whatever is selected, and puts the answer after it.
+        d.keys("^a^x7*6^a^k<Enter><Enter>");
+        assert_eq!(d.app.ed.text(), "7*6 = 42");
+        d.keys("^k1/0<Enter>");
+        assert!(d.draw().contains("Can't work that out: "), "{}", d.draw());
+        d.keys("<Esc>");
+        assert_eq!(d.app.ed.text(), "7*6 = 42");
+    }
+
+    #[test]
+    fn new_notes_go_in_the_current_class() {
+        let mut d = desk(&[("biology/cells.md", "x")]);
+        d.keys("^o<Enter>^n<Enter>Enzymes<Enter>They speed things up.^s");
+        let name = format!("{} Enzymes", today());
+        assert_eq!(d.files(), [format!("biology/{name}"), "biology/cells".into()]);
+        assert_eq!(d.read(&format!("biology/{name}.md")), "# Enzymes\n\nThey speed things up.");
+        // Typing a class that doesn't exist yet makes it.
+        d.keys("^nhistory<Enter>Rome<Enter>^s");
+        assert!(d.files().contains(&format!("history/{} Rome", today())));
+        // The same title twice makes a second note.
+        d.keys("^n<Enter>Rome<Enter>^s");
+        assert!(d.files().contains(&format!("history/{} Rome 2", today())));
+    }
+
+    #[test]
+    fn choosing_a_class() {
+        let mut d = desk(&[("art/ink.md", "ink"), ("biology/cells.md", "cells")]);
+        d.keys("^ocells<Enter>^n");
+        let screen = d.draw();
+        assert!(screen.contains("which class is it for?") && screen.contains("No class"), "{screen}");
+        d.keys("<Down><Down><Enter>");
+        assert!(d.draw().contains(" New class "));
+        d.keys("<Enter>");
+        assert!(d.draw().contains("a class needs a name"));
+        d.keys("Maths<Enter>");
+        let screen = d.draw();
+        assert!(screen.contains(" New note in Maths ") && screen.contains("It will be saved as"), "{screen}");
+        d.keys("Sets");
+        let Some(Popup::Ask(ask)) = &d.app.popup else { panic!() };
+        let path = d.app.saves_as(ask).unwrap();
+        assert!(path.ends_with(&format!("/notes/Maths/{} Sets.md", today())), "{path}");
+        // Changing your mind leaves nothing behind.
+        d.keys("<Esc>");
+        assert_eq!(d.files(), ["art/ink", "biology/cells"]);
+        assert!(!d.root.join("Maths").exists());
+        // An existing class is offered before a new one with a similar name.
+        d.keys("^nbio<Enter>");
+        assert!(d.draw().contains(" New note in biology "));
+        d.keys("<Esc>^nbio<Down><Enter>");
+        assert!(d.draw().contains(" New note in bio "));
+    }
+
+    #[test]
+    fn moves_between_classes() {
+        let mut d = desk(&[("art/ink.md", "ink"), ("biology/cells.md", "cells")]);
+        d.keys("^ocells<Enter>");
+        d.app.run(Command::Move);
+        d.keys("art<Enter>");
+        assert_eq!(d.files(), ["art/cells", "art/ink"]);
+        assert!(d.draw().contains("Now in art, called “cells”"));
+        d.keys("!^s");
+        assert_eq!(d.read("art/cells.md"), "!cells");
+        d.app.run(Command::Move);
+        d.keys("no class<Enter>");
+        assert_eq!(d.files(), ["art/ink", "cells"]);
+        d.app.run(Command::Move);
+        d.keys("Chemistry<Enter>");
+        assert_eq!(d.files(), ["Chemistry/cells", "art/ink"]);
+        // A name that's taken is explained, and can be fixed on the spot.
+        d.app.run(Command::Move);
+        d.keys("art<Enter>^r<Back><Back><Back><Back><Back>ink<Enter>");
+        assert!(d.draw().contains("already a note with that name"));
+        d.keys(" 2<Enter>");
+        assert_eq!(d.files(), ["art/ink", "art/ink 2"]);
+    }
+
+    #[test]
+    fn leaves_files_from_elsewhere_alone() {
+        let mut d = desk(&[("n.md", "x")]);
+        let other = d.root.parent().unwrap().join("other.md");
+        fs::write(&other, "text").unwrap();
+        d.app.open(&other, None);
+        for command in [Command::Rename, Command::Move, Command::Trash] {
+            d.app.run(command);
+            assert!(d.app.popup.is_none());
+            assert!(d.draw().contains("isn't in your notes folder"));
+        }
+    }
+
+    #[test]
+    fn home_screen() {
+        let mut d = home_desk(&[]);
+        let screen = d.draw();
+        assert!(screen.contains("► New note") && screen.contains("Your notes are kept in"), "{screen}");
+        assert!(!screen.contains("Keep writing") && !screen.contains("Open a note"), "{screen}");
+        // Everything from here needs only arrows, Enter and a title.
+        d.keys("<Enter><Enter>First<Enter>text^s");
+        assert_eq!(d.files(), [format!("{} First", today())]);
+        d.keys("<F2>");
+        let screen = d.draw();
+        assert!(screen.contains("► Keep writing") && screen.contains("First"), "{screen}");
+        assert!(!screen.contains("Recent notes"));
+        d.keys("<Enter>!");
+        assert!(d.app.ed.text().ends_with("text!"));
+
+        let mut d = home_desk(&[("bio/2026-12-27 Cells.md", "cells"), ("art/ink.md", "ink")]);
+        let screen = d.draw();
+        assert!(screen.contains("Recent notes") && screen.contains("bio · 27 Dec"), "{screen}");
+        // Typing here goes nowhere, and closing a list comes back.
+        d.keys("abc<Down><Enter><Esc>");
+        assert!(d.app.home && d.app.ed.text().is_empty());
+        d.keys("<End><Up><Enter>");
+        assert!(!d.app.home);
+        assert!(!d.app.ed.text().is_empty());
+        d.keys("<F2><Up><Enter>");
+        assert!(d.app.done);
+    }
+
+    #[test]
+    fn esc_backs_out_one_step_at_a_time() {
+        let mut d = desk(&[("n.md", "one two")]);
+        d.keys("^on<Enter>^d<Esc>");
+        assert!(d.app.script.is_none() && d.app.popup.is_none());
+        d.keys("^ <Right><Esc>");
+        assert!(!d.app.ed.marking() && d.app.popup.is_none());
+        d.keys("<Esc>");
+        assert!(matches!(d.app.popup, Some(Popup::Menu(_))));
+        d.keys("<Esc>x");
+        assert_eq!(d.app.ed.text(), "oxne two");
+    }
+
+    #[test]
+    fn selecting_shows_its_keys_and_enter_copies() {
+        let mut d = desk(&[("n.md", "one two")]);
+        d.keys("^on<Enter><Esc><Right><Down><Down><Enter>");
+        assert!(d.draw().contains("Use the arrows to select"));
+        d.keys("<Right><Right><Right><Enter>");
+        assert!(d.draw().contains("Copied."));
+        assert_eq!((d.app.ed.text(), d.app.ed.clipboard.as_str()), ("one two", "one"));
+        d.keys("<End>^v");
+        assert_eq!(d.app.ed.text(), "one twoone");
+        // With something selected, the menus open on Copy.
+        d.keys("^a<Esc><Enter>");
+        assert_eq!(d.app.ed.clipboard, "one twoone");
+    }
+
+    #[test]
+    fn formatting_from_the_menu() {
+        let mut d = desk(&[]);
+        d.keys("Plan<Esc><Right><Right><Enter><Enter>");
+        d.keys("<Esc><Right><Right><Down><Enter>big<Right><Right>.");
+        assert_eq!(d.app.ed.text(), "# Plan\n**big**.");
+        d.keys("<Enter><Esc><Left><Left><Left><Left><Up><Up><Enter>milk");
+        assert_eq!(d.app.ed.text(), "# Plan\n**big**.\n- [ ] milk");
+    }
+
+    #[test]
+    fn a_new_note_never_replaces_unsaved_text() {
+        let mut d = desk(&[]);
+        d.keys("important^n<Enter><Enter>");
+        assert_eq!(d.read(&format!("{}.md", today())), "important");
+        assert_eq!(d.app.ed.text(), "");
+        d.keys("second^q");
+        assert_eq!(d.read(&format!("{} 2.md", today())), "second");
+        assert!(d.app.done);
+    }
+
+    #[test]
+    fn switching_notes_saves_and_keeps_places() {
+        let mut d = desk(&[("a/one.md", "first\nsecond"), ("a/two.md", "other")]);
+        d.keys("^oone<Enter><Down>!^otwo<Enter>?^oone<Enter>");
+        assert_eq!(d.read("a/one.md"), "first\n!second");
+        assert_eq!(d.read("a/two.md"), "?other");
+        assert_eq!(d.app.ed.cursor(), "first\n!".len());
+    }
+
+    #[test]
+    fn a_failed_save_never_loses_the_text() {
+        let mut d = desk(&[("a/one.md", "first"), ("a/two.md", "other")]);
+        d.keys("^oone<Enter>new ");
+        // A folder in the way of the file makes saving fail, even for root.
+        fs::remove_file(d.root.join("a/one.md")).unwrap();
+        fs::create_dir(d.root.join("a/one.md")).unwrap();
+        d.keys("^otwo<Enter>");
+        assert_eq!(d.app.ed.text(), "new first", "left the note without saving it");
+        assert!(d.draw().contains("Couldn't save"));
+        d.app.tick();
+        assert!(d.app.sleep_for().unwrap() > SAVE_AFTER, "retrying in a tight loop");
+        d.keys("^q");
+        assert!(!d.app.done);
+        fs::remove_dir(d.root.join("a/one.md")).unwrap();
+        d.keys("^q");
+        assert!(d.app.done);
+        assert_eq!(d.read("a/one.md"), "new first");
+    }
+
+    #[test]
+    fn searches_every_note() {
+        let mut d = desk(&[("bio/water.md", "\u{feff}# Water\r\nIt is H₂O.\r\n"), ("x.md", "none")]);
+        d.keys("^ox<Enter>^gh2o");
+        let screen = d.draw();
+        assert!(screen.contains("bio/water") && screen.contains("It is H₂O."), "{screen}");
+        d.keys("<Enter>");
+        assert_eq!(&d.app.ed.text()[..d.app.ed.cursor()], "# Water\nIt is H₂O");
+        d.keys("!^s");
+        assert_eq!(d.read("bio/water.md"), "\u{feff}# Water\r\nIt is H₂O!.\r\n");
+    }
+
+    #[test]
+    fn finds_without_risking_the_text() {
+        let mut d = desk(&[("n.md", "cat dog cat bird Cat")]);
+        d.keys("^on<Enter>^fcat");
+        assert!(d.draw().contains("1 of 3"));
+        d.keys("<Enter>");
+        assert!(d.draw().contains("2 of 3"));
+        d.keys("<Up><Up><Esc>!");
+        assert_eq!(d.app.ed.text(), "cat dog cat bird Cat!");
+        d.keys("^fzebra");
+        assert!(d.draw().contains("Not found"));
+        d.keys("<Enter><Up><Esc>");
+    }
+
+    #[test]
+    fn sidebar_opens_renames_and_trashes() {
+        let mut d = desk(&[("bio/cells.md", "cells"), ("bio/dna.md", "dna"), ("art/ink.md", "ink")]);
+        d.keys("^ocells<Enter>^b");
+        assert!(d.app.side_focus);
+        assert!(d.draw().contains("▼ bio"));
+        d.keys("r<Back><Back><Back><Back><Back>tissue<Enter>");
+        assert_eq!(d.files(), ["art/ink", "bio/dna", "bio/tissue"]);
+        assert!(d.draw().contains("Now in bio, called “tissue”"));
+        d.keys("d<Esc>");
+        assert!(d.draw().contains("bio / tissue"));
+        assert_eq!(d.files().len(), 3);
+        d.keys("d<Enter>");
+        assert_eq!(d.files(), ["art/ink", "bio/dna"]);
+        assert_eq!(d.read(".trash/tissue.md"), "cells");
+        assert_eq!(d.app.ed.text(), "dna");
+        // Nothing brings the trashed note back.
+        d.keys("^q");
+        assert_eq!(d.files(), ["art/ink", "bio/dna"]);
+    }
+
+    #[test]
+    fn trashing_the_last_note_leaves_an_empty_one() {
+        let mut d = desk(&[]);
+        d.keys("oops^s");
+        d.app.run(Command::Trash);
+        d.keys("<Enter>");
+        assert_eq!(d.files(), [""; 0]);
+        assert_eq!(d.app.ed.text(), "");
+        d.keys("again^s");
+        assert_eq!(d.read(&format!("{}.md", today())), "again");
+    }
+
+    #[test]
+    fn classes() {
+        let mut d = desk(&[]);
+        d.keys("^b");
+        d.keys("cMaths<Enter>");
+        assert!(d.draw().contains("Maths"));
+        d.keys("n<Enter><Enter>1+1^s");
+        assert_eq!(d.files(), [format!("Maths/{}", today())]);
+        d.keys("^b<Home>d<Down>d");
+        assert!(d.draw().contains("still has notes"));
+    }
+
+    #[test]
+    fn menus_name_the_right_keys() {
+        for (command, name, key) in MENUS.iter().flat_map(|(_, items)| *items) {
+            let event = match (key.strip_prefix("Ctrl+"), key.strip_prefix('F')) {
+                (Some("Space"), _) => KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+                (Some(k), _) => {
+                    let k = k.to_ascii_lowercase().chars().next().unwrap();
+                    KeyEvent::new(KeyCode::Char(k), KeyModifiers::CONTROL)
+                }
+                (_, Some(n)) => KeyEvent::from(KeyCode::F(n.parse().unwrap())),
+                _ => continue,
+            };
+            assert_eq!(shortcut(event), Some(*command), "{name}");
+        }
+        let mut d = desk(&[]);
+        // Every line of every menu can be reached with the arrows and is drawn.
+        d.keys("<Esc>");
+        for (name, items) in MENUS {
+            assert!(d.draw().lines().next().unwrap().contains(name));
+            for (_, item, _) in *items {
+                assert!(d.draw().contains(item), "{item}");
+                d.keys("<Down>");
+            }
+            d.keys("<Right>");
+        }
+        // A key shown in the menu also works while the menu is open.
+        d.keys("^t");
+        assert_eq!((d.app.ed.text(), d.app.popup.is_none()), ("- [ ] ", true));
+        // The menu stays for things that take a few presses.
+        d.app.popup = Some(Popup::Menu(Menu { menu: 3, item: 3 }));
+        d.keys("<Enter>");
+        assert!(matches!(d.app.popup, Some(Popup::Menu(_))));
+    }
+
+    #[test]
+    fn text_only_never_wakes_when_idle() {
+        let mut d = desk(&[("n.md", "words here")]);
+        d.keys("^on<Enter>");
+        assert!(d.app.sleep_for().unwrap() <= Duration::from_millis(60_050));
+        d.keys("^e");
+        assert_eq!(d.app.sleep_for(), None);
+        let screen = d.draw();
+        assert!(screen.contains("Just your writing"));
+        d.keys("<Down>");
+        let screen = d.draw();
+        assert!(!screen.contains("Menus") && !screen.contains("saved") && screen.contains("words here"));
+        d.keys("<Esc>");
+        assert!(d.draw().contains("Backup"));
+    }
+
+    #[test]
+    fn remembers_the_last_note_and_place() {
+        let mut d = desk(&[("a/one.md", "first"), ("a/two.md", "other")]);
+        d.keys("^otwo<Enter><Right><Right>^b^b^q");
+        let (tx, _rx) = channel();
+        let again = App::new(d.root.clone(), None, d.app.state_file.clone(), tx, None).unwrap();
+        assert_eq!((again.ed.text(), again.ed.cursor(), again.sidebar), ("other", 2, false));
+    }
+
+    #[test]
+    fn syncing_updates_the_open_note() {
+        let mut d = desk(&[("n.md", "before")]);
+        d.keys("^on<Enter>");
+        d.app.start_job("Working…", || Ok("Done".into()));
+        assert!(d.draw().contains("Working…"));
+        let done = d.jobs.recv().unwrap();
+        fs::write(d.root.join("n.md"), "after").unwrap();
+        d.app.handle(done);
+        assert_eq!(d.app.ed.text(), "after");
+        assert!(d.draw().contains("Done"));
+        // With unsaved edits, both versions are kept instead.
+        d.keys("mine ");
+        fs::write(d.root.join("n.md"), "theirs").unwrap();
+        d.app.handle(Event::Job(Ok(String::new())));
+        d.keys("^s");
+        assert_eq!(d.read("n.md"), "mine after");
+        assert_eq!(d.read("n (other version).md"), "theirs");
+    }
+
+    #[test]
+    fn pasting_from_another_program() {
+        let mut d = desk(&[("n.md", "")]);
+        d.keys("^on<Enter>");
+        d.app.handle(Event::Term(TermEvent::Paste("- a\r- b\r".into())));
+        assert_eq!(d.app.ed.text(), "- a\n- b\n");
+        d.keys("^f");
+        d.app.handle(Event::Term(TermEvent::Paste("b\n".into())));
+        assert!(d.draw().contains("1 of 1"));
+    }
+
+    #[test]
+    fn shows_the_battery() {
+        let mut d = desk(&[]);
+        let mut shown = |battery| {
+            d.app.battery.1 = battery;
+            d.draw().lines().last().unwrap().to_owned()
+        };
+        assert!(!shown(None).contains('%'));
+        let battery = Battery { percent: 83, charging: false, watts: Some(4.21) };
+        assert!(shown(Some(battery)).ends_with("   83% 4.2 W "));
+        let battery = Battery { percent: 9, charging: true, watts: None };
+        assert!(shown(Some(battery)).ends_with("   +9% "));
+    }
+
+    #[test]
+    fn draws_at_any_size() {
+        let long = "# Title\n\n- [x] done and dusted\n> quote 漢字 e\u{301} 👩‍🔬\n---\n```\ncode\n```\n".repeat(20);
+        let mut d = desk(&[("some class with a long name/a very long title for a note indeed.md", &long)]);
+        d.keys("^o<Enter>");
+        d.app.battery.1 = Some(Battery { percent: 100, charging: false, watts: Some(12.3) });
+        for (w, h) in [(1, 1), (19, 3), (20, 4), (21, 5), (40, 8), (80, 11), (81, 25), (240, 67)] {
+            d.screen = Terminal::new(TestBackend::new(w, h)).unwrap();
+            for keys in ["", "^b", "<Esc>", "^fdone", "<Esc>", "^gdone", "<Esc>", "<F1>", "<Right>",
+                "<Up>", "<Right>", "<Up>", "<Esc>", "^n", "zz", "<Enter>", "a title", "<Esc>", "^r", "<Esc>", "<F2>",
+                "<Down>", "<End>", "<F1>", "<Esc>", "<Home>", "<Enter>", "^e", "<F1>", "<Esc>", "^d", "^e", "^ ",
+                "<Up>", "<Esc>", "<End>", "x"] {
+                d.keys(keys);
+                d.draw();
+            }
+        }
+    }
+
+    /// Hammer the whole app with random keys: it must not panic, and what is on disk
+    /// must match what is on screen after saving.
+    #[test]
+    fn random_keys() {
+        let mut seed = 7u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut d = desk(&[("a/one.md", "# one\n- [ ] x\n"), ("b/two.md", "two\n\ntwo"), ("three.md", "")]);
+        let plain = [
+            KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right, KeyCode::Home, KeyCode::End,
+            KeyCode::PageUp, KeyCode::PageDown, KeyCode::Enter, KeyCode::Esc, KeyCode::Tab, KeyCode::BackTab,
+            KeyCode::Backspace, KeyCode::Delete, KeyCode::F(1), KeyCode::F(2),
+        ];
+        for i in 0..6000 {
+            let (code, mods) = match next(10) {
+                0..=3 => (plain[next(plain.len())], KeyModifiers::NONE),
+                4 => (plain[next(8)], KeyModifiers::SHIFT),
+                5 | 6 => {
+                    let c = b"abcdefghjmnoprstuvwxyz "[next(23)] as char;
+                    (KeyCode::Char(c), KeyModifiers::CONTROL)
+                }
+                _ => {
+                    let c = ['a', 'n', '2', ' ', '-', '#', '*', '`', '漢', '\u{301}', 'd', 'w'][next(12)];
+                    (KeyCode::Char(c), KeyModifiers::NONE)
+                }
+            };
+            // Leave the machine itself alone: no sleeping, shutting down or real jobs.
+            if let Some(Popup::Menu(m)) = &d.app.popup
+                && matches!(MENUS[m.menu].1[m.item].0, Command::Sleep | Command::PowerOff | Command::Sync
+                    | Command::Usb | Command::Wifi | Command::Dimmer | Command::Brighter)
+            {
+                d.app.popup = None;
+            }
+            d.press(code, mods);
+            if i % 50 == 0 {
+                assert!(d.app.save());
+                if d.app.doc.path.exists() {
+                    assert_eq!(fs::read_to_string(&d.app.doc.path).unwrap(), d.app.ed.text());
+                }
+            }
+        }
+    }
+}

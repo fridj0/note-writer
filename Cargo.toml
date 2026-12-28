@@ -1,0 +1,20 @@
+[package]
+name = "nw"
+version = "0.1.0"
+edition = "2024"
+description = "A small, low-power note writer for a bare Linux console"
+license = "MIT"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+ratatui = "0.30.2"
+signal-hook = "0.4.7"
+unicode-segmentation = "1.14.0"
+unicode-width = "0.2.3"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+strip = true

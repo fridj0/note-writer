@@ -1,0 +1,8 @@
+[Unit]
+Description=Notes only
+Documentation=man:systemd.special(7)
+Requires=basic.target
+Wants=nw-session.service systemd-logind.service systemd-user-sessions.service NetworkManager.service
+After=basic.target rescue.service rescue.target
+Conflicts=rescue.service rescue.target
+AllowIsolate=yes
