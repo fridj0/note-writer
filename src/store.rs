@@ -50,6 +50,12 @@ impl Document {
         out.into_bytes()
     }
 
+    /// How many bytes `text` takes up in the file.
+    pub fn size(&self, text: &str) -> usize {
+        let returns = if self.crlf { text.matches('\n').count() } else { 0 };
+        text.len() + returns + if self.bom { BOM.len() } else { 0 }
+    }
+
     /// Save `text`. If something else changed the file since we read it, that version
     /// is kept in a second file, whose path is returned.
     pub fn save(&mut self, text: &str) -> io::Result<Option<PathBuf>> {

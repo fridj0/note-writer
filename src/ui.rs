@@ -522,6 +522,7 @@ fn status(buf: &mut Buffer, area: Rect, app: &mut App) {
         1 => "1 word".to_owned(),
         n => format!("{n} words"),
     };
+    let words = if buf.area.width >= 70 { format!("{words} · {}", size(app.size())) } else { words };
     right = put_right(buf, right.saturating_sub(3), y, &words, on(Slot::Dim));
 
     let room = |x: u16| right.saturating_sub(x + 2);
@@ -729,5 +730,15 @@ fn border(buf: &mut Buffer, r: Rect, style: Style) {
     }
     for (x, y, s) in [(r.x, r.y, "┌"), (right, r.y, "┐"), (r.x, bottom, "└"), (right, bottom, "┘")] {
         buf[(x, y)].set_symbol(s).set_style(style);
+    }
+}
+
+/// A file size, such as "812 bytes" or "1.2 kB".
+fn size(bytes: usize) -> String {
+    match bytes {
+        1 => "1 byte".to_owned(),
+        0..1000 => format!("{bytes} bytes"),
+        1000..999_950 => format!("{:.1} kB", bytes as f64 / 1e3),
+        _ => format!("{:.1} MB", bytes as f64 / 1e6),
     }
 }

@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::known;
 use crate::script::{self, Script};
 
 const FUNCTIONS: &[&str] = &[
@@ -11,22 +12,6 @@ const FUNCTIONS: &[&str] = &[
     "arctan", "sinh", "cosh", "tanh", "round", "floor", "ceil", "mean", "median", "min", "max", "gcd", "lcm",
 ];
 const CONSTANTS: &[&str] = &["pi", "π", "e"];
-/// Constants by the names people write, and qalc's names for them.
-const NAMED: &[(&str, &str)] = &[
-    ("avogadro number", "avogadro"),
-    ("avogadro constant", "avogadro"),
-    ("planck constant", "planck"),
-    ("boltzmann constant", "boltzmann"),
-    ("faraday constant", "faraday"),
-    ("gas constant", "gas_constant"),
-    ("gravitational constant", "newtonian_constant"),
-    ("coulomb constant", "coulombs_constant"),
-    ("speed of light", "c"),
-    ("elementary charge", "elementary_charge"),
-    ("electron mass", "electron_mass"),
-    ("proton mass", "proton_mass"),
-    ("neutron mass", "neutron_mass"),
-];
 /// Units recognised inside a note. The calculator box takes any that qalc knows.
 const UNITS: &[&str] = &[
     "m", "km", "cm", "mm", "nm", "in", "ft", "mi", "g", "kg", "mg", "s", "ms", "min", "h", "hr", "L", "mL", "mol",
@@ -38,7 +23,8 @@ const LONG_UNITS: &[&str] = &[
     "meter", "metre", "yard", "mile", "gram", "tonne", "second", "minute", "hour", "day", "week", "year", "liter",
     "litre", "mole", "newton", "joule", "watt", "volt", "amp", "ampere", "ohm", "hertz", "pascal", "kelvin",
     "celsius", "fahrenheit", "degree", "radian", "pound", "ounce", "gallon", "calorie",
-    "acre", "hectare", "ton", "pint", "byte", "bit", "atmosphere", "barn",
+    "acre", "hectare", "ton", "pint", "byte", "bit", "atmosphere", "barn", "month", "decade", "century", "centurie",
+    "rankine", "rankin", "coulomb", "farad", "tesla", "siemen", "weber", "lumen", "horsepower", "knot",
 ];
 const PREFIXES: &[(&str, &str)] =
     &[("kilo", "k"), ("centi", "c"), ("milli", "m"), ("micro", "µ"), ("nano", "n"), ("mega", "M"), ("giga", "G")];
@@ -73,6 +59,10 @@ pub struct Answer {
 }
 
 impl Answer {
+    pub fn new(reading: &str, answer: &str) -> Answer {
+        Answer { reading: reading.to_owned(), answer: answer.to_owned(), solved: false, note: None }
+    }
+
     pub fn shown(&self) -> String {
         if self.solved { self.answer.clone() } else { format!("= {}", self.answer) }
     }
@@ -81,9 +71,9 @@ impl Answer {
     pub fn plain(&self) -> bool {
         let number = self.answer.strip_prefix('-').unwrap_or(&self.answer);
         !self.solved
-            && number.starts_with(|c: char| c.is_ascii_digit())
+            && (number.starts_with(|c: char| c.is_ascii_digit()) || number == "i")
             && !self.answer.contains(['[', '^'])
-            && (!self.answer.contains(" + ") || self.answer.chars().all(|c| " +-/".contains(c) || c.is_ascii_digit()))
+            && (!self.answer.contains(" + ") || self.answer.chars().all(|c| " +-/.i".contains(c) || c.is_ascii_digit()))
     }
 
     /// The answer to put after the "=" that was typed. For "x =", that leaves out the "x =".
@@ -138,6 +128,12 @@ pub fn find(line: &str) -> Option<&str> {
     // Set after something unknown is used in a sum, until the sum is over.
     let mut skip = false;
     let mut after_letter = false;
+    // Whether a constant's name comes next, perhaps after "the".
+    let names_next = |i: usize| {
+        let rest = line[i..].trim_start();
+        let rest = rest.strip_prefix("the ").unwrap_or(rest);
+        known::named(line, line.len() - rest.len(), true).is_some()
+    };
     let mut i = 0;
     while let Some(c) = line[i..].chars().next() {
         let at = i;
@@ -161,12 +157,16 @@ pub fn find(line: &str) -> Option<&str> {
             }
             start.get_or_insert(at);
             last = Last::Number;
+        } else if let Some(name) = (c.is_alphabetic() && !value && !skip).then_some(at).and_then(|at| known::named(line, at, start.is_some())) {
+            i = at + name.len;
+            start.get_or_insert(at);
+            last = Last::Value;
         } else if is_word(c) {
             let word = &rest[..rest.find(|c| !is_word(c)).unwrap_or(rest.len())];
             i = at + word.len();
             let then = line[i..].trim_start().chars().next();
             let base = word.trim_end_matches(|c: char| c == '_' || plain_digit(c).is_some());
-            let times = (word == "x" && value && line[..at].ends_with(' ') && line[i..].starts_with(' '))
+            let times = (matches!(word, "x" | "times") && value && line[..at].ends_with(' ') && line[i..].starts_with(' '))
                 || (word == "of" && line[..at].trim_end().ends_with('%'));
             if skip && times {
                 continue;
@@ -177,7 +177,9 @@ pub fn find(line: &str) -> Option<&str> {
                 start.get_or_insert(at);
                 works = true;
                 last = Last::Operator;
-            } else if times && then.is_some_and(|c| c.is_ascii_digit() || c == '(') {
+            } else if word == "the" && last == Last::Operator && names_next(i) {
+                continue;
+            } else if times && (then.is_some_and(|c| c.is_ascii_digit() || c == '(') || names_next(i)) {
                 works = true;
                 last = Last::Operator;
             } else if matches!(word, "squared" | "cubed") && value && !skip {
@@ -220,6 +222,8 @@ pub fn find(line: &str) -> Option<&str> {
                     restart = true;
                     after_letter = false;
                 }
+                // The start of an item in a list.
+                '-' | '*' | '+' if spaced && line[..at].trim().is_empty() => (restart, after_letter) = (true, false),
                 _ if skip && "(){},+-*/^×÷·%!°√".contains(c) => continue,
                 '(' if start.is_none() && line[..at].ends_with(is_word) => skip = true,
                 '(' | '{' if c == '(' || line[..at].ends_with('^') => {
@@ -268,24 +272,18 @@ pub fn find(line: &str) -> Option<&str> {
     let whole = matches!(last, Last::Value | Last::Number | Last::Unit) && depth == 0;
     let sum = line[start.filter(|_| whole && !skip)?..].trim_end();
     // "e" is only taken as the number when it's all there is.
-    let constant = CONSTANTS.contains(&sum) && (sum != "e" || line.trim() == "e");
+    let constant = CONSTANTS.contains(&sum) && (sum != "e" || line.trim() == "e")
+        || known::named(line, line.trim_end().len() - sum.len(), false).is_some_and(|name| name.len == sum.len());
     (works || constant).then_some(sum)
 }
 
-/// Other things `line` might end with: a named constant, or something like "5 km in miles".
+/// Other things `line` might end with, like "5 km in miles".
 /// Words are only guessed at here, so it's up to qalc whether they make sense.
 pub fn guesses(line: &str) -> Vec<&str> {
     let line = line.trim_end();
     let starts = |c: fn(char) -> bool| {
         line.char_indices().filter(move |(i, first)| c(*first) && !line[..*i].ends_with(|b: char| b.is_alphanumeric() || b == '.'))
     };
-    let named = starts(char::is_alphabetic).map(|(i, _)| &line[i..]).find(|end| {
-        let end = plain_name(end).to_ascii_lowercase();
-        NAMED.iter().any(|(name, _)| *name == end)
-    });
-    if let Some(name) = named {
-        return vec![name];
-    }
     let from = [": ", "= ", ", ", "; ", ". "].iter().filter_map(|s| line.rfind(s)).max().map_or(0, |i| i + 2);
     let Some(to) = [" in ", " to ", " as ", " into "].iter().filter_map(|s| line.rfind(s)).max() else {
         return Vec::new();
@@ -294,10 +292,6 @@ pub fn guesses(line: &str) -> Vec<&str> {
     if target.split_whitespace().count() > 4 || !target.starts_with(char::is_alphabetic) {
         return Vec::new();
     }
-    let constant = |i: usize| {
-        let rest = plain_name(&line[i..]).to_ascii_lowercase();
-        NAMED.iter().any(|(name, _)| rest.starts_with(name))
-    };
     // Not from halfway through something in brackets.
     let whole = |i: usize| {
         line[i..].chars().try_fold(0i32, |depth, c| match c {
@@ -309,15 +303,10 @@ pub fn guesses(line: &str) -> Vec<&str> {
     let starts_with_unit = |i: usize| line[i..].split(|c: char| !c.is_alphabetic()).next().is_some_and(is_unit);
     let first = from + line[from..].len() - line[from..].trim_start().len();
     starts(|c| c.is_alphanumeric() || c == '(' || c == '-')
-        .filter(|(i, c)| (from..to).contains(i) && (!c.is_alphabetic() || constant(*i) || (*i == first && starts_with_unit(*i))) && whole(*i))
+        .filter(|(i, c)| (from..to).contains(i) && (!c.is_alphabetic() || known::named(line, *i, false).is_some() || (*i == first && starts_with_unit(*i))) && whole(*i))
         .take(3)
         .map(|(i, _)| &line[i..])
         .collect()
-}
-
-/// "Avogadro's number" and "Avogadro number" are the same.
-fn plain_name(name: &str) -> String {
-    name.replace("'s ", " ").replace("’s ", " ")
 }
 
 fn is_unit(word: &str) -> bool {
@@ -332,12 +321,12 @@ fn is_word(c: char) -> bool {
 }
 
 /// The value of a normal or subscript digit.
-fn plain_digit(c: char) -> Option<char> {
+pub fn plain_digit(c: char) -> Option<char> {
     let small = script::kind(c) == Some(Script::Sub);
     Some(if small { script::plain(c) } else { c }).filter(char::is_ascii_digit)
 }
 
-fn number_len(text: &str) -> usize {
+pub fn number_len(text: &str) -> usize {
     let digits = |from: usize| text[from..].bytes().take_while(u8::is_ascii_digit).count();
     let mut end = digits(0);
     while end > 0 && text[end..].starts_with(',') && digits(end + 1) == 3 {
@@ -361,12 +350,6 @@ fn number_len(text: &str) -> usize {
 /// Put words the way qalc takes them: "5 cubic feet in liters" becomes "5 feet^3 to liters".
 /// Also returns whether the answer should be in mixed units, like feet and inches.
 fn reword(sum: &str) -> (String, bool) {
-    let mut sum = plain_name(sum);
-    for (name, qalc) in NAMED {
-        if let Some(at) = sum.to_ascii_lowercase().find(name) {
-            sum.replace_range(at..at + name.len(), qalc);
-        }
-    }
     let mut parts: Vec<String> = Vec::new();
     for c in sum.chars() {
         let kind = |c: char| (c.is_alphabetic() && script::kind(c).is_none(), c.is_whitespace());
@@ -400,7 +383,7 @@ fn reword(sum: &str) -> (String, bool) {
             "of" if before.as_deref() == Some("%") => out.push("*".into()),
             "Wh" | "kWh" | "MWh" | "mAh" => out.push(format!("({}*h)", part.trim_end_matches('h'))),
             // Here "in" isn't inches, and "as" isn't attoseconds.
-            "in" | "as" | "into" if before.is_some() && is_word(next)
+            "in" | "as" | "into" if before.is_some() && (is_word(next) || parts[i..].concat().ends_with(" year)"))
                 && !next.is_some_and(|n| ["in", "to", "as", "into", "per", "x"].contains(&n.as_str())) =>
             {
                 out.push("to".into());
@@ -412,6 +395,10 @@ fn reword(sum: &str) -> (String, bool) {
             "to" => {
                 converted = true;
                 out.push(part.into());
+            }
+            "base" if converted && next.is_some_and(|n| n == "units") => {
+                out.push(part.into());
+                i += 2;
             }
             "fractions" if converted => out.push("fraction".into()),
             "percentage" if converted => out.push("percent".into()),
@@ -521,6 +508,9 @@ fn has_two_parts(chars: &[char]) -> bool {
     false
 }
 
+/// What to say about "5 kg in meters".
+pub const MISMATCH: &str = "those measure different things";
+
 /// Work out `sum`. `folder` is where qalc's settings are kept.
 pub fn work_out(sum: &str, folder: &Path) -> Result<Answer, String> {
     let mut sum = without_equals(sum).trim_end_matches('?');
@@ -529,6 +519,9 @@ pub fn work_out(sum: &str, folder: &Path) -> Result<Answer, String> {
     }
     for start in ["what is ", "What is ", "what's ", "What's ", "the ", "The "] {
         sum = sum.strip_prefix(start).unwrap_or(sum).trim_start();
+    }
+    if let Some(answer) = known::answer(sum) {
+        return Ok(answer);
     }
     calculate(sum, folder).map_err(|e| {
         // It names just the "h" of "hello", which wouldn't make sense to anyone.
@@ -540,27 +533,105 @@ pub fn work_out(sum: &str, folder: &Path) -> Result<Answer, String> {
 }
 
 fn calculate(sum: &str, folder: &Path) -> Result<Answer, String> {
-    let (worded, mixed) = reword(sum);
-    let ready = tidy(&worded)?;
+    let (filled, about, only_a_name) = known::fill_in(sum);
+    let (worded, mixed) = reword(&filled);
+    let mut ready = tidy(&worded)?;
     if mixed {
         let mut answer = understand(&qalc(&ready, folder, Some("mixed"))?)?;
         answer.answer = answer.answer.replace(" + ", " ");
         return Ok(answer);
     }
+    let mut note = about;
+    let conversion = ready.split_once(" to ").map(|(from, to)| (from.trim().to_owned(), to.trim().to_owned()));
+    if let Some((from, to)) = &conversion {
+        if let Some(periods) = to.strip_prefix('(').and_then(|t| t.strip_suffix(" year)")) {
+            // qalc has no word for these, so it's asked how many of them there are.
+            let mut answer = understand(&qalc(&format!("({from}) / ({periods} year)"), folder, None)?)?;
+            if answer.answer.contains(char::is_alphabetic) {
+                return Err(MISMATCH.to_owned());
+            }
+            answer.answer = format!("{} {}", answer.answer, sum.rsplit(' ').next().unwrap_or_default());
+            return Ok(answer);
+        }
+        if let Some(degrees) = temperatures(from, to) {
+            ready = degrees;
+        } else if let Some((top, bottom)) = (to == "fraction").then_some(from).and_then(|n| repeating(n)) {
+            ready = format!("{top}/{bottom} to fraction");
+            note = Some("If the digits go on forever");
+        }
+    }
     let mut answer = understand(&qalc(&ready, folder, None)?)?;
     if answer.solved && !answer.answer.starts_with(['x', 'y', 'z']) {
         return estimate(&ready, answer.reading, folder);
     }
+    if let Some((from, to)) = &conversion
+        && !only_a_name
+        && doubtful(&answer.answer, to)
+        && understand(&qalc(&format!("({from}) / ({to})"), folder, Some("plain"))?)
+            .is_ok_and(|ratio| ratio.answer.contains(char::is_alphabetic))
+    {
+        return Err(MISMATCH.to_owned());
+    }
     // qalc likes to answer in millimoles or picojoules. Unless that was asked for, don't.
-    if !ready.contains(" to ") && !uses_units_of(sum, &answer.answer) {
+    if !ready.contains(" to ") && !uses_units_of(&filled, &answer.answer) {
         let plain = qalc(&ready, folder, Some("plain")).and_then(|out| understand(&out));
         answer = in_given_unit(sum, &ready, &answer.answer, folder).or(plain.ok()).unwrap_or(answer);
     }
     let meant = ["rad", "pi", "π"].iter().any(|word| sum.contains(word));
     if answer.reading.contains("radian") && !meant && !answer.solved {
-        answer.note = Some("For degrees: sin(30 deg)");
+        note = Some("For degrees: sin(30 deg)");
     }
+    if only_a_name || note.is_some() && conversion.is_some() {
+        answer.reading = sum.trim().to_owned();
+    }
+    answer.note = note.or(answer.note);
     Ok(answer)
+}
+
+/// Whether `answer` might not be in the unit that was asked for. qalc doesn't say when it can't be.
+fn doubtful(answer: &str, to: &str) -> bool {
+    let (got, wanted) = (words(answer), words(to));
+    wanted.iter().all(|w| is_unit(w)) && (got.len() > wanted.len() + 1 || !wanted.iter().all(|w| got.contains(w)))
+}
+
+/// "50 F to C" is about temperature, though to qalc those letters are farads and coulombs.
+fn temperatures(from: &str, to: &str) -> Option<String> {
+    let scale = |unit: &str| {
+        let unit = ["degrees", "degree", "deg", "°"].iter().find_map(|d| unit.strip_prefix(d)).unwrap_or(unit).trim();
+        Some(match unit {
+            "C" => "celsius",
+            "F" => "fahrenheit",
+            "K" => "kelvin",
+            _ => match unit.to_lowercase().trim_end_matches('s') {
+                "celsiu" | "centigrade" => "celsius",
+                "fahrenheit" => "fahrenheit",
+                "kelvin" => "kelvin",
+                "rankine" => "rankine",
+                _ => return None,
+            },
+        })
+    };
+    let sign = usize::from(from.starts_with('-'));
+    let len = sign + number_len(&from[sign..]);
+    let to = scale(to)?;
+    (len > sign).then(|| scale(from[len..].trim())).flatten().map(|unit| format!("{} {unit} to {to}", &from[..len]))
+}
+
+/// The fraction that a decimal such as 0.1111111 was cut off from, if there's a simple one.
+fn repeating(number: &str) -> Option<(u64, u64)> {
+    let digits = number.split_once('.')?.1;
+    let value: f64 = number.parse().ok()?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) || digits.len() < 5 || !(0.0..1000.0).contains(&value) {
+        return None;
+    }
+    // Any decimal is close to some fraction, so the fewer the digits, the simpler it has to be.
+    let precision = 0.1f64.powi(digits.len().min(13) as i32);
+    let limit = (0.01 / precision).sqrt().min(1000.0) as u64;
+    let bottom = (1..=limit).find(|b| ((value * *b as f64).round() / *b as f64 - value).abs() < precision)?;
+    let top = (value * bottom as f64).round() as u64;
+    // Something like 0.12500 stops there, so qalc has it right already.
+    let stops = 10u64.pow(9).is_multiple_of(bottom);
+    (!stops && top > 0).then_some((top, bottom))
 }
 
 /// An area or volume in the unit that was typed, so that 5 cm × 3 cm is in cm².
@@ -640,12 +711,14 @@ fn estimate(sum: &str, reading: String, folder: &Path) -> Result<Answer, String>
 
 /// Whether every unit in `answer` was in `sum` too.
 fn uses_units_of(sum: &str, answer: &str) -> bool {
-    let words = |text: &str| -> Vec<String> {
-        text.split(|c: char| !c.is_alphabetic() || script::kind(c).is_some()).filter(|w| !w.is_empty()).map(str::to_owned).collect()
-    };
     let given = words(sum);
     let long = |w: &str| PREFIXES.iter().any(|(long, short)| w.starts_with(short) && sum.contains(long));
-    words(answer).iter().all(|w| given.contains(w) || long(w))
+    words(answer).iter().all(|w| given.contains(w) || given.contains(&w.trim_end_matches('s')) || long(w))
+}
+
+/// The words in `text`, without any small letters.
+fn words(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_alphabetic() || script::kind(c).is_some()).filter(|w| !w.is_empty()).collect()
 }
 
 /// Run qalc, with its usual settings or one of the variations on them.
@@ -712,7 +785,7 @@ fn understand(out: &str) -> Result<Answer, String> {
     }
     match answer {
         "true" => return Err("that's always true".to_owned()),
-        "false" if reading.contains(['x', 'y', 'z']) => return Err("no number makes that true".to_owned()),
+        "false" if reading.contains(['x', 'y', 'z']) => return Err("no real number makes that true".to_owned()),
         "false" => return Err("that's never true".to_owned()),
         _ if reading.starts_with("save(") => return Err("there's nothing to work out".to_owned()),
         _ => {}
@@ -736,10 +809,16 @@ fn after_last_sign(line: &str) -> &str {
 
 /// Use a normal minus sign, and write 6.02E23 mol^-1 as 6.02 × 10²³ mol⁻¹.
 fn pretty(answer: &str) -> String {
-    let answer = answer.replace('−', "-");
+    let mut answer = answer.replace('−', "-");
     if answer.starts_with("0x") {
         return answer;
     }
+    // Its name for a year.
+    if let Some(number) = answer.strip_suffix(" a_j") {
+        answer = format!("{number} year{}", if number == "1" { "" } else { "s" });
+    }
+    answer = answer.replace("a_j", "year");
+    answer = small(&answer).unwrap_or(answer);
     let mut out = String::new();
     let mut rest = answer.as_str();
     while let Some(at) = rest.find(['E', '^']) {
@@ -760,6 +839,21 @@ fn pretty(answer: &str) -> String {
         }
     }
     out + rest
+}
+
+/// 0.000056 as 5.6E-5, which is easier to read.
+fn small(answer: &str) -> Option<String> {
+    let (sign, number) = answer.strip_prefix('-').map_or(("", answer), |n| ("-", n));
+    let decimals = number.strip_prefix("0.0000")?;
+    let len = decimals.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, rest) = decimals.split_at(len);
+    let first = digits.trim_start_matches('0');
+    if first.is_empty() || rest.contains(" + ") || rest.starts_with('E') {
+        return None;
+    }
+    let power = 5 + digits.len() - first.len();
+    let point = if first.len() > 1 { "." } else { "" };
+    Some(format!("{sign}{}{point}{}E-{power}{rest}", &first[..1], &first[1..]))
 }
 
 #[cfg(test)]
@@ -798,6 +892,19 @@ mod tests {
             ("20% of 50", "20% of 50"),
             ("we take π", "π"),
             ("e", "e"),
+            ("this is Faraday's constant", "Faraday's constant"),
+            ("Stefan-Boltzmann constant", "Stefan-Boltzmann constant"),
+            ("avogadro's number / 48124371283", "avogadro's number / 48124371283"),
+            ("E = 9.11e-31 kg * speed of light^2", "9.11e-31 kg * speed of light^2"),
+            ("n = 36 g / molar mass of H₂O", "36 g / molar mass of H₂O"),
+            ("20% of the speed of light", "20% of the speed of light"),
+            ("so 3 times the speed of light", "3 times the speed of light"),
+            ("2 x electron mass", "2 x electron mass"),
+            ("5 * the gas constant", "5 * the gas constant"),
+            ("- gas constant", "gas constant"),
+            ("- 5+3", "5+3"),
+            ("  * 2*3", "2*3"),
+            ("**R:** gas constant", "gas constant"),
         ] {
             assert_eq!(find(line), Some(sum), "{line}");
         }
@@ -810,6 +917,9 @@ mod tests {
             "(3+4", "3+4)", "5 5", "cost + 3*4", "wow!", "H₂O", "5 km", "50%", "the total", "x * (3+4)", "5+3 apples",
             "2 * * 3", "**5+5**", "é+1", "x × 3 + 4", "()", "sqrt()", "2+x*3", "--5", "x₁ + 5 + 2", "-5",
             "we use e", "vitamin e", "**bold**", "**5**", "a//2", "barn^{3/2}",
+            "specific gas constant", "Richardson-Boltzmann constant", "x * gas constant", "Q: 3 gas constant",
+            "half the electron mass", "x * the gas constant", "x - the gas constant", "twice the speed of light",
+            "a third of the speed of light", "x times the speed of light", "n x gas constant",
         ] {
             assert_eq!(find(line), None, "{line}");
         }
@@ -822,7 +932,6 @@ mod tests {
             ("Run: 5 km in miles", &["5 km in miles"]),
             ("so 3 times 5 km as miles", &["3 times 5 km as miles", "5 km as miles"]),
             ("barn^{3/2} in liters", &["barn^{3/2} in liters"]),
-            ("this is Faraday's constant", &["Faraday's constant"]),
             ("speed of light in km/s", &["speed of light in km/s"]),
             ("notes in class", &[]),
             ("from 9 to 5", &[]),
@@ -844,7 +953,7 @@ mod tests {
             ("5 cubic meters in liters", "5 meters^3 to liters"),
             ("3 m squared", "3 m^2"),
             ("1.5 kWh", "1.5 (kW*h)"),
-            ("Avogadro’s number * 2", "avogadro * 2"),
+            ("1 ohm in base units", "1 ohm to base"),
         ] {
             assert_eq!(reword(sum), (worded.to_owned(), false));
         }
@@ -874,72 +983,165 @@ mod tests {
     }
 
     #[test]
+    fn recognises_repeating_decimals() {
+        for (number, fraction) in [
+            ("0.11111111111111111", Some((1, 9))),
+            ("0.33333", Some((1, 3))),
+            ("0.142857142857", Some((1, 7))),
+            ("0.66667", Some((2, 3))),
+            ("1.3333333", Some((4, 3))),
+            // Those stop, or aren't close enough to anything simple.
+            ("0.12500", None),
+            ("0.333", None),
+            ("0.31416", None),
+            ("3.14159265", None),
+            ("0.00000", None),
+            ("5", None),
+            ("x.11111", None),
+        ] {
+            assert_eq!(repeating(number), fraction, "{number}");
+        }
+    }
+
+    #[test]
     fn writes_answers_plainly() {
         assert_eq!(pretty("2.007333333E23 kg"), "2.007333333 × 10²³ kg");
         assert_eq!(pretty("−1E−20"), "-1 × 10⁻²⁰");
         assert_eq!(pretty("0x1E5"), "0x1E5");
         assert_eq!(pretty("5 EUR"), "5 EUR");
+        assert_eq!(pretty("0.00000005670374419 W/(m²·K⁴)"), "5.670374419 × 10⁻⁸ W/(m²·K⁴)");
+        assert_eq!(pretty("−0.00005"), "-5 × 10⁻⁵");
+        assert_eq!(pretty("0.0005 m"), "0.0005 m");
+        assert_eq!((pretty("53 a_j"), pretty("1 a_j"), pretty("5 m/a_j")), ("53 years".into(), "1 year".into(), "5 m/year".into()));
         assert_eq!(pretty("6.02E23 mol^−1"), "6.02 × 10²³ mol⁻¹");
     }
 
-    #[test]
-    fn works_things_out() {
-        if Command::new("qalc").arg("--version").output().is_err() {
+    fn has_qalc() -> bool {
+        let found = Command::new("qalc").arg("--version").output().is_ok();
+        if !found {
             eprintln!("skipped: qalc isn't installed");
+        }
+        found
+    }
+
+    /// Work out some sums, a few at a time.
+    fn check(sums: &[(&str, Result<&str, &str>)]) {
+        if !has_qalc() {
+            return;
+        }
+        std::thread::scope(|scope| {
+            for part in sums.chunks(sums.len().div_ceil(4)) {
+                scope.spawn(move || {
+                    let dir = tempfile::tempdir().unwrap();
+                    for (sum, wanted) in part {
+                        let got = work_out(sum, dir.path()).map(|a| a.shown());
+                        assert_eq!(got.as_deref().map_err(String::as_str), *wanted, "{sum}");
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn right_answers() {
+        check(&[
+            ("sqrt(69420)", Ok("= 263.4767542")),
+            ("7/2", Ok("= 3.5")),
+            ("-5 + 3", Ok("= -2")),
+            ("log(100)", Ok("= 2")),
+            ("log₂(8)", Ok("= 3")),
+            ("max(3, 4)", Ok("= 4")),
+            ("80 - 15%", Ok("= 68")),
+            ("2^0.5", Ok("= 1.414213562")),
+            ("sin(30 deg)", Ok("= 0.5")),
+            ("1,000 * 3", Ok("= 3000")),
+            ("5 km to miles", Ok("= 3.106855961 mi")),
+            ("6.022*10^23 / 2", Ok("= 3.011 × 10²³")),
+            ("9.81 m/s² * 70 kg", Ok("= 686.7 N")),
+            ("x + 1 = 3", Ok("x = 2")),
+            ("5 km in miles", Ok("= 3.106855961 mi")),
+            ("185 cm to feet and inches", Ok("= 6 ft 0.8346456693 in")),
+            ("5 cm x 3 cm", Ok("= 15 cm²")),
+            ("5 mm * 3", Ok("= 15 mm")),
+            ("6 g / (18 g/mol)", Ok("= 0.3333333333 mol")),
+            ("faraday's constant", Ok("= 96485.33212 C/mol")),
+            ("Stefan-Boltzmann constant", Ok("= 5.670374419 × 10⁻⁸ W/(m²·K⁴)")),
+            ("boltzmann's constant", Ok("= 1.380649 × 10⁻²³ J/K")),
+            ("avogadros number / 2", Ok("= 3.01107038 × 10²³ mol⁻¹")),
+            ("speed of light in km/s", Ok("= 299792.458 km/s")),
+            ("speed of sound", Ok("= 343 m/s")),
+            ("20% of the speed of light", Ok("= 59958491.6 m/s")),
+            ("3 times the speed of light", Ok("= 899377374 m/s")),
+            ("2 x speed of sound", Ok("= 686 m/s")),
+            ("36.03 g / molar mass of H₂O", Ok("= 2 mol")),
+            ("molar mass of carbon", Ok("= 12.011 g/mol")),
+            ("galactic year in years", Ok("= 230000000 years")),
+            ("galactic year", Ok("= 230000000 years")),
+            ("5.3 decades in years", Ok("= 53 years")),
+            ("50 years in decades", Ok("= 5 decades")),
+            ("1 metric ton in pounds", Ok("= 2204.622622 lb")),
+            ("50 rankin in C", Ok("= -245.3722222 °C")),
+            ("-40 F in C", Ok("= -40 °C")),
+            ("20°C in kelvin", Ok("= 293.15 K")),
+            ("68 degrees fahrenheit to celsius", Ok("= 20 °C")),
+            ("0.11111111111111111 as a fraction", Ok("= 1/9")),
+            ("0.25 as a fraction", Ok("= 1/4")),
+            ("300 GB/month in TB/day", Ok("= 0.009856262834 TB/d")),
+            ("1 ohm in V", Ok("= 1 V/A")),
+            ("1 ohm", Ok("= 1 V/A")),
+            ("1 ohm in base units", Ok("= 1 kg·m²/(A²·s³)")),
+            ("sqrt(-1)", Ok("= i")),
+            ("5 to hex", Ok("= 0x5")),
+            ("0.5 as a percentage", Ok("= 50%")),
+            ("what is 5 plus 5?", Ok("= 10")),
+            ("solve(x^2=4)", Ok("= 2 or -2")),
+            ("2^x + log(x) = 3", Ok("x ≈ 1.497990825")),
+            ("25 celsius + 5 celsius", Ok("= 30 °C")),
+        ]);
+    }
+
+    #[test]
+    fn says_what_is_wrong() {
+        check(&[
+            ("2+2=5", Err("that's never true")),
+            ("2+2=4", Err("that's always true")),
+            ("x^2 + 1 = 0", Err("no real number makes that true")),
+            ("3 +", Err("something is missing from that sum")),
+            ("hello there", Err("that isn't a sum")),
+            ("sin(x) = 2", Err("no real number makes that true")),
+            ("5 kg to m", Err(MISMATCH)),
+            ("1 coulomb in J/s", Err(MISMATCH)),
+            ("5 kg in decades", Err(MISMATCH)),
+            ("1/0", Err("Division by zero")),
+            ("5 blorps + 2", Err("qalc doesn't know \"blorps\"")),
+        ]);
+        if has_qalc() {
+            let dir = tempfile::tempdir().unwrap();
+            for bad in ["", "sqrt(", "5 ++ * 3", "asdf(3)", "factor(2^300+1)", "x"] {
+                let result = work_out(bad, dir.path());
+                assert!(result.is_err(), "{bad}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn reads_and_offers_answers() {
+        if !has_qalc() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("qalc");
         let get = |sum: &str| work_out(sum, &folder);
-        for (sum, answer) in [
-            ("sqrt(69420)", "= 263.4767542"),
-            ("7/2", "= 3.5"),
-            ("-5 + 3", "= -2"),
-            ("log(100)", "= 2"),
-            ("log₂(8)", "= 3"),
-            ("max(3, 4)", "= 4"),
-            ("80 - 15%", "= 68"),
-            ("2^0.5", "= 1.414213562"),
-            ("sin(30 deg)", "= 0.5"),
-            ("1,000 * 3", "= 3000"),
-            ("5 km to miles", "= 3.106855961 mi"),
-            ("6.022*10^23 / 2", "= 3.011 × 10²³"),
-            ("9.81 m/s² * 70 kg", "= 686.7 N"),
-            ("x + 1 = 3", "x = 2"),
-            ("5 km in miles", "= 3.106855961 mi"),
-            ("185 cm to feet and inches", "= 6 ft 0.8346456693 in"),
-            ("5 cm x 3 cm", "= 15 cm²"),
-            ("5 mm * 3", "= 15 mm"),
-            ("6 g / (18 g/mol)", "= 0.3333333333 mol"),
-            ("faraday's constant", "= 96485.33212 C/mol"),
-            ("what is 5 plus 5?", "= 10"),
-            ("solve(x^2=4)", "= 2 or -2"),
-            ("2^x + log(x) = 3", "x ≈ 1.497990825"),
-            ("25 celsius + 5 celsius", "= 30 °C"),
-        ] {
-            assert_eq!(get(sum).map(|a| a.shown()), Ok(answer.to_owned()), "{sum}");
-        }
         assert_eq!(get("sin(30)").unwrap().reading, "sin(30 radians)");
         assert!(get("sin(30)").unwrap().note.is_some());
         assert!(get("sin(pi/2)").unwrap().note.is_none());
         assert_eq!(get("5+5 =").unwrap().after("5+5 ="), "5+5 = 10");
+        assert!(get("sqrt(-1)").unwrap().plain() && get("(1 + 2i) * 1.5").unwrap().plain());
+        assert_eq!(get("Stefan-Boltzmann constant").unwrap().reading, "Stefan-Boltzmann constant");
+        assert!(get("speed of sound").unwrap().note.is_some() && get("0.3333333 as a fraction").unwrap().note.is_some());
         assert!(get("5 km / 2").unwrap().plain() && get("3-5").unwrap().plain());
         assert!(!get("3 m + 2 s").unwrap().plain() && !get("x+1=3").unwrap().plain());
         assert_eq!(get("x+1=3").unwrap().after("x+1=3 "), "x+1=3 → x = 2");
-        for (sum, problem) in [
-            ("2+2=5", "that's never true"),
-            ("2+2=4", "that's always true"),
-            ("x^2 + 1 = 0", "no number makes that true"),
-            ("3 +", "something is missing from that sum"),
-            ("hello there", "that isn't a sum"),
-            ("5 blorps + 2", "qalc doesn't know \"blorps\""),
-        ] {
-            assert_eq!(get(sum), Err(problem.to_owned()));
-        }
-        for bad in ["", "1/0", "sqrt(", "5 ++ * 3", "asdf(3)", "hello there", "factor(2^300+1)", "x"] {
-            let result = get(bad);
-            assert!(result.is_err(), "{bad}: {result:?}");
-        }
         // The settings are ours, and qalc leaves them as they are.
         assert!(get("8/2(2+2)").is_ok());
         assert_eq!(fs::read_to_string(folder.join("qalc.cfg")).unwrap(), SETTINGS);

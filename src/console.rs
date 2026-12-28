@@ -145,7 +145,7 @@ mod tests {
                 .map(|s| std::str::from_utf8(s).unwrap())
                 .collect();
             let ui = crate::ui::SYMBOLS.chars();
-            for c in crate::script::all().chain(ui).chain(' '..='~') {
+            for c in crate::script::all().chain(ui).chain(crate::known::GARBLE.chars()).chain(' '..='~') {
                 assert!(chars.contains(c), "{size} has no {c}");
             }
         }

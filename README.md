@@ -54,8 +54,11 @@ don't want it, just keep typing. All of these work:
 |---|---|
 | Sums | `sqrt(69420) =`, `3^2 =`, `4**3 =`, `20% of 50 =` |
 | Units | `5 kg * 9.8 m/s^2 =`, `5 cm x 3 cm =` |
-| Conversions | `5 km in miles =`, `1.5 as a fraction =`, `185 cm in feet and inches =` |
-| Constants | `pi =`, `Avogadro's number =`, `speed of light in km/s =` |
+| Conversions | `5 km in miles =`, `68 F in C =`, `185 cm in feet and inches =` |
+| Fractions | `1.5 as a fraction =`, and `0.1111111 as a fraction =` is 1/9 |
+| Constants | `pi =`, `Avogadro's number / 2 =`, `speed of light in km/s =` |
+| Chemistry | `molar mass of Ca(OH)₂ =`, `36 g / molar mass of H₂O =` |
+| What a unit is made of | `1 ohm =` is 1 V/A |
 | Equations | Write `x + 3 = 5` on one line, then `x =` on the next |
 
 For bigger things, open Edit > Calculator (Ctrl+K). It takes the same sums, and whole equations
@@ -67,6 +70,10 @@ a mistake. Three things to know:
 - `log(100)` is 2, as on a school calculator. `qalc` alone gives the natural log, which is `ln`.
 - Angles are in radians unless you say degrees: `sin(30 deg)`.
 - `1/2x` means 1/(2x), and `8/2(2+2)` is 1. Add brackets if you mean something else.
+
+It knows about 50 constants by name, mostly from physics and chemistry: the gas, Planck,
+Stefan-Boltzmann and Rydberg constants, the electron, proton and muon mass, the Bohr radius, the
+speed of sound and so on. They're listed in `src/known.rs`.
 
 ### Other things
 

@@ -16,6 +16,7 @@ use ratatui::crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventK
 use crate::console::Console;
 use crate::editor::{Editor, LineKind, find_all};
 use crate::calc::{self, Answer};
+use crate::known;
 use crate::library::{Corpus, Library, Note, fuzzy, split_date};
 use crate::script::Script;
 use crate::store::{Document, write_atomic};
@@ -357,6 +358,14 @@ pub fn place(path: &Path) -> String {
     }
 }
 
+fn cant_work_out(problem: &str) -> String {
+    if problem == "Division by zero" {
+        let now = Local::now().timestamp_micros() as u64;
+        return format!("{} can't divide by zero", known::garble(now));
+    }
+    format!("Can't work that out: {problem}")
+}
+
 fn today() -> String {
     Local::now().format("%Y-%m-%d").to_string()
 }
@@ -437,6 +446,11 @@ impl App {
                 n
             }
         }
+    }
+
+    /// The size of the note's file, once saved.
+    pub fn size(&self) -> usize {
+        self.doc.size(self.ed.text())
     }
 
     /// The answer to the sum before the cursor, if it was just typed.
@@ -875,8 +889,16 @@ impl App {
             solved.and_then(|solved| solved.map_err(|e| problem = Some(e)).ok())
         } else if let Some(sum) = calc::find(line) {
             calc::work_out(sum, &folder).map_err(|e| problem = Some(e)).ok().filter(Answer::plain)
+        } else if let Some(answer) = known::answer(line) {
+            Some(answer)
         } else {
-            let found = calc::guesses(line).into_iter().find_map(|sum| calc::work_out(sum, &folder).ok());
+            let found = calc::guesses(line).into_iter().find_map(|sum| match calc::work_out(sum, &folder) {
+                Err(e) if e == calc::MISMATCH => {
+                    problem = Some(e);
+                    None
+                }
+                other => other.ok(),
+            });
             found.filter(Answer::plain)
         };
         if let Some(answer) = answer {
@@ -884,7 +906,7 @@ impl App {
             let text = format!("{space}{}", answer.alone());
             self.sum = Some(Sum { at: (self.ed.revision(), at), answer, text });
         } else if let Some(problem) = problem {
-            self.say(format!("Can't work that out: {problem}"));
+            self.say(cant_work_out(&problem));
         }
     }
 
@@ -904,7 +926,7 @@ impl App {
             }
             match calc::work_out(&ask.input, &self.calc_folder()) {
                 Ok(worked) => *answer = Some(worked),
-                Err(e) => self.complain(format!("Can't work that out: {e}")),
+                Err(e) => self.complain(cant_work_out(&e)),
             }
         }
         ask.action = if answer.is_some() { "Add to note" } else { "Work it out" };
@@ -1781,7 +1803,7 @@ mod tests {
         if !has_qalc() {
             return;
         }
-        for (typed, wanted) in [
+        let sums = [
             // A space before the answer only if there's one before the "=".
             ("2+3=", "2+3=5"),
             ("2 + 3 =", "2 + 3 = 5"),
@@ -1793,20 +1815,34 @@ mod tests {
             ("1.5 as a fraction =", "1.5 as a fraction = 1 + 1/2"),
             ("5 cm x 3 cm =", "5 cm x 3 cm = 15 cm²"),
             ("Avogadro's number =", "Avogadro's number = 6.02214076 × 10²³ mol⁻¹"),
+            ("stefan-boltzmann constant =", "stefan-boltzmann constant = 5.670374419 × 10⁻⁸ W/(m²·K⁴)"),
+            ("avogadros number / 2 =", "avogadros number / 2 = 3.01107038 × 10²³ mol⁻¹"),
+            ("18.015 g / molar mass of H_2O =", "18.015 g / molar mass of H₂O = 1 mol"),
+            ("5.3 decades in years =", "5.3 decades in years = 53 years"),
+            ("sqrt(-1) =", "sqrt(-1) = i"),
+            ("1 ohm =", "1 ohm = 1 V/A"),
+            ("Thela Hun Ginjeet =", "Thela Hun Ginjeet = Heat In The Jungle"),
             // "x =" solves the equation above it.
             ("x+3 = 5|x =", "x+3 = 5\nx = 2"),
             ("x^2 = 4||x =", "x² = 4\n\nx = 2 or -2"),
             ("Q1: 2^x + log(x) = 3|x=", "Q1: 2ˣ + log(x) = 3\nx=1.497990825"),
             ("y = 2x + 1|x =", "y = 2x + 1\nx = 0.5y - 0.5"),
-        ] {
-            let mut d = desk(&[]);
-            for c in typed.chars() {
-                let code = if c == '|' { KeyCode::Enter } else { KeyCode::Char(c) };
-                d.app.key(KeyEvent::from(code));
+        ];
+        std::thread::scope(|scope| {
+            for part in sums.chunks(sums.len().div_ceil(4)) {
+                scope.spawn(move || {
+                    for (typed, wanted) in part {
+                        let mut d = desk(&[]);
+                        for c in typed.chars() {
+                            let code = if c == '|' { KeyCode::Enter } else { KeyCode::Char(c) };
+                            d.app.key(KeyEvent::from(code));
+                        }
+                        d.keys("<Tab>");
+                        assert_eq!(d.app.ed.text(), *wanted);
+                    }
+                });
             }
-            d.keys("<Tab>");
-            assert_eq!(d.app.ed.text(), wanted);
-        }
+        });
         for quiet in ["5 people in class =", "9/10 in maths =", "P*V = 3x|x =", "f(x) = 2x|x =", "a == b ="] {
             let mut d = desk(&[]);
             d.keys(&quiet.replace('|', "<Enter>"));
@@ -1814,7 +1850,9 @@ mod tests {
         }
         let mut d = desk(&[]);
         d.keys("1/0=");
-        assert!(d.draw().contains("Can't work that out: Division by zero"), "{}", d.draw());
+        assert!(d.draw().contains("can't divide by zero"), "{}", d.draw());
+        d.keys("<Enter>1 coulomb in J/s =");
+        assert!(d.draw().contains("Can't work that out: those measure different things"), "{}", d.draw());
         // Typing past the "=" and erasing back to it brings the answer back.
         d.keys("<Enter>5+5= x<Back>");
         assert!(d.draw().contains("5 + 5 = 10"));
@@ -1847,7 +1885,7 @@ mod tests {
         d.keys("^a^x7*6^a^k<Enter><Enter>");
         assert_eq!(d.app.ed.text(), "7*6 = 42");
         d.keys("^k1/0<Enter>");
-        assert!(d.draw().contains("Can't work that out: "), "{}", d.draw());
+        assert!(d.draw().contains("can't divide by zero"), "{}", d.draw());
         d.keys("<Esc>");
         assert_eq!(d.app.ed.text(), "7*6 = 42");
     }
@@ -2030,7 +2068,7 @@ mod tests {
         assert_eq!(d.app.ed.text(), "new first", "left the note without saving it");
         assert!(d.draw().contains("Couldn't save"));
         d.app.tick();
-        assert!(d.app.sleep_for().unwrap() > SAVE_AFTER, "retrying in a tight loop");
+        assert!(d.app.save_due().unwrap() > Instant::now() + SAVE_AFTER, "retrying in a tight loop");
         d.keys("^q");
         assert!(!d.app.done);
         fs::remove_dir(d.root.join("a/one.md")).unwrap();
@@ -2236,7 +2274,15 @@ mod tests {
     /// must match what is on screen after saving.
     #[test]
     fn random_keys() {
-        let mut seed = 7u64;
+        // Side by side, because it's slow.
+        std::thread::scope(|scope| {
+            for seed in [7, 99, 2024, 31337] {
+                scope.spawn(move || press_random_keys(seed));
+            }
+        });
+    }
+
+    fn press_random_keys(mut seed: u64) {
         let mut next = |n: usize| {
             seed ^= seed << 13;
             seed ^= seed >> 7;
@@ -2249,7 +2295,7 @@ mod tests {
             KeyCode::PageUp, KeyCode::PageDown, KeyCode::Enter, KeyCode::Esc, KeyCode::Tab, KeyCode::BackTab,
             KeyCode::Backspace, KeyCode::Delete, KeyCode::F(1), KeyCode::F(2),
         ];
-        for i in 0..6000 {
+        for i in 0..3000 {
             let (code, mods) = match next(10) {
                 0..=3 => (plain[next(plain.len())], KeyModifiers::NONE),
                 4 => (plain[next(8)], KeyModifiers::SHIFT),

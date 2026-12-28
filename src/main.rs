@@ -4,6 +4,7 @@ mod app;
 mod calc;
 mod console;
 mod editor;
+mod known;
 mod library;
 mod md;
 mod script;
