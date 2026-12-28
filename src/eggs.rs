@@ -85,8 +85,25 @@ const EGGS: &[Entry] = &[
     offered("man man", "", "is an American experimental rock band from Philadelphia currently based in Brooklyn. Lead singer, songwriter, multi-instrumentalist Honus Honus (Ryan Kattner) is accompanied by a revolving collective of multi-instrumentalist musicians and vocalists. The usage of monikers/nicknames is a Dadaist nod to aliases assumed by musicians such as The Edge."),
     egg("make love", "", "make: *** No rule to make target 'love'.  Stop."),
     egg("hello world", "", "hi!"),
-    egg("apt-get moo", "apt moo", "pacman is better"),
-    // add more package managers here and say pacman is better
+    // Package managers. Real words (apt, snap, brew…) need a command after them: "apt = suitable" is a note.
+    egg(
+        "apt-get|apt-get moo|apt-get install|apt-get update|apt-get upgrade|\
+         sudo apt-get install|sudo apt-get update|sudo apt-get upgrade|\
+         apt moo|apt install|apt update|apt upgrade|sudo apt install|sudo apt update|sudo apt upgrade|\
+         dnf|dnf install|dnf update|dnf upgrade|sudo dnf install|sudo dnf update|sudo dnf upgrade|\
+         yum install|yum update|sudo yum install|sudo yum update|\
+         zypper|zypper install|zypper dup|sudo zypper install|sudo zypper dup|\
+         apk add|apk upgrade|sudo apk add|sudo apk upgrade|\
+         emerge --sync|sudo emerge --sync|xbps-install|xbps-install -su|sudo xbps-install -su|\
+         nix-env|nix-env -i|guix install|eopkg|eopkg install|sudo eopkg install|slackpkg|\
+         snap install|sudo snap install|flatpak|flatpak install|flatpak update|\
+         pkg install|sudo pkg install|port install|sudo port install|\
+         brew install|brew update|brew upgrade|winget|winget install|winget upgrade|\
+         choco install|choco upgrade|scoop install|scoop update",
+        "",
+        "pacman is better",
+    ),
+    egg("yay -s|yay -syu|paru|paru -s|paru -syu", "", "that's just pacman with extra steps"),
     egg("pacman -syu", "sudo pacman -syu", "that's the spirit."),
     egg(
         "year of the linux desktop",
@@ -364,7 +381,12 @@ mod tests {
             "the mitochondria make ATP",
             "in the court of law",
             "what is the airspeed of a plane",
-            "sudo apt update",
+            "apt",
+            "snap",
+            "brew",
+            "port",
+            "yay",
+            "sudo apt update the laptop",
             "the French Revolution",
             "a + b",
             "so",
