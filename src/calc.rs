@@ -792,6 +792,9 @@ impl Calc {
             answer.answer = answer.answer.replace(" + ", " ");
             return Ok(answer);
         }
+        if let Some(answer) = self.huge_factorial(sum, &ready) {
+            return answer;
+        }
         let mut note = about.map(str::to_owned);
         let conversion = ready.split_once(" to ").map(|(from, to)| (from.trim().to_owned(), to.trim().to_owned()));
         if let Some((from, to)) = &conversion {
@@ -919,6 +922,47 @@ impl Calc {
         Ok(answer)
     }
 
+    /// The first digits of a factorial that would take qalc too long to work out in full.
+    ///
+    /// This is Stirling's series, which gets better as the number grows: past a million it's right to
+    /// more than 60 digits. The power of ten takes up some of the digits it's worked out with.
+    fn huge_factorial(&self, sum: &str, ready: &str) -> Option<Result<Answer, String>> {
+        const EXACT_UP_TO: f64 = 1e6;
+        const TOO_BIG_FROM: f64 = 1e30;
+        let mut whole = ready.trim();
+        while whole.ends_with(')') && part_at_end(whole) == Some(0) {
+            whole = whole[1..whole.len() - 1].trim();
+        }
+        let of = whole.strip_suffix('!')?.trim_end();
+        match of.parse::<f64>() {
+            Ok(n) if of.starts_with(|c: char| c.is_ascii_digit()) => {
+                if n <= EXACT_UP_TO {
+                    return None;
+                }
+            }
+            _ if part_at_end(of) == Some(0) => {}
+            _ => return None,
+        }
+        let n = format!("({of})");
+        let log = format!(
+            "(({n}*ln({n})-{n}+ln(2*pi*{n})/2+1/(12*{n})-1/(360*{n}^3)+1/(1260*{n}^5)-1/(1680*{n}^7)+1/(1188*{n}^9))/ln(10))"
+        );
+        let calc = Calc { rounding: Some(Rounding::Digits(90)), ..self.clone() };
+        let out = calc.qalc(&format!("[{n}, floor({log}), 10^({log}-floor({log}))]"), None).ok()?;
+        let mut parts = out.trim_end().strip_suffix(']')?.rsplit_once('[')?.1.split_whitespace();
+        let (n, power, digits) = (parts.next()?, parts.next()?, parts.next()?);
+        let n = n.parse::<f64>().ok().filter(|n| *n > EXACT_UP_TO)?;
+        if n >= TOO_BIG_FROM {
+            return Some(Err(TOO_BIG.to_owned()));
+        }
+        let power: String = power.split('.').next()?.chars().map(|c| Script::Super.convert(c)).collect::<Option<_>>()?;
+        let digits = match self.rounding {
+            Some(rounding @ (Rounding::Places(_) | Rounding::Digits(_))) => rounded(digits, rounding, self.strict),
+            _ => rounded(digits, Rounding::Digits(10), false),
+        };
+        Some(Ok(Answer::new(sum.trim(), &format!("{digits} × 10{power}"))))
+    }
+
     /// The answer in the unit that was typed, so that 5 cm × 3 cm is in cm².
     fn in_given_unit(&self, sum: &str, ready: &str, answer: &str) -> Option<Answer> {
         let unit = answer.rsplit_once(' ')?.1;
@@ -1005,6 +1049,10 @@ impl Calc {
     /// `answer` with as many digits as were asked for.
     pub fn round(&self, answer: &str) -> String {
         let Some(rounding) = self.rounding.filter(|_| !answer.starts_with("0x")) else { return answer.to_owned() };
+        // 9.33 × 10¹⁵⁷ is as near to a hundred as it gets.
+        if matches!(rounding, Rounding::Zeros(_)) && answer.contains(" × 10") && !answer.contains(" × 10⁻") {
+            return Calc { rounding: Some(Rounding::Digits(10)), strict: false, ..self.clone() }.round(answer);
+        }
         let mut out = String::new();
         let mut at = 0;
         while let Some(c) = answer[at..].chars().next() {

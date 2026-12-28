@@ -65,6 +65,7 @@ and it also works for things that aren't clearly sums, such as a single letter. 
 | In words | `three meters per second squared =`, `the square root of 144 =`, `average of 4, 8 and 15 =` |
 | Money | `$5 * 3 =` is $15 |
 | Rounding | `1/7 to 20 digits =`, `2/3 to 3 decimal places =` |
+| Huge factorials | `1000000000! =` is 9.904626579 × 10⁸⁵⁶⁵⁷⁰⁵⁵²² |
 | Algebra | `(x+1)² =`, `factor x² - 4 =`, `derivative of x³ =`, `integral of x^2 from 0 to 3 =` |
 
 It also remembers what you wrote higher up in the same note:
