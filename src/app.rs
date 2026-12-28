@@ -77,6 +77,7 @@ pub enum Command {
     Mark,
     Calculator,
     Digits,
+    Order,
     GreyAnswers,
     Theme,
     Folder,
@@ -127,6 +128,7 @@ pub const MENUS: &[(&str, &[MenuItem])] = &[
         (Command::Find, "Find in this note", "Ctrl+F"),
         (Command::Calculator, "Calculator", "Ctrl+K"),
         (Command::Digits, "Digits in answers", ""),
+        (Command::Order, "Order of operations", ""),
         (Command::GreyAnswers, "Grey answers on or off", ""),
     ]),
     ("Format", &[
@@ -175,6 +177,8 @@ pub enum Pick {
     CopyTo(usb::Stick),
     Theme(usize),
     Digits(usize),
+    /// Whether to follow PEMDAS.
+    Order(bool),
     /// Use this class, which may not exist yet. Empty means none.
     Class(Purpose, String),
     /// Ask what to call a new class first.
@@ -208,6 +212,7 @@ pub enum Source {
     /// The colours, with the ones to go back to.
     Themes(usize),
     Digits,
+    Order,
     /// The classes, starting on the one named.
     Classes(Purpose, String),
 }
@@ -1070,7 +1075,7 @@ impl App {
     }
 
     fn calc(&self) -> Calc {
-        Calc { folder: self.state_file.with_file_name("qalc"), rounding: self.settings.rounding(), ..Calc::default() }
+        Calc { folder: self.state_file.with_file_name("qalc"), rounding: self.settings.rounding(), pemdas: self.settings.pemdas, ..Calc::default() }
     }
 
     fn calculator_key(&mut self, mut ask: Ask, key: KeyEvent, changed: bool) {
@@ -1319,6 +1324,7 @@ impl App {
             },
             Command::Theme => self.pick(Source::Themes(self.theme.at), "Colours"),
             Command::Digits => self.pick(Source::Digits, "Digits in answers"),
+            Command::Order => self.pick(Source::Order, "Order of operations"),
             Command::GreyAnswers => {
                 self.settings.grey = !self.settings.grey;
                 self.sum = None;
@@ -1725,6 +1731,10 @@ impl App {
                     add(name, Item::new(*name, format!("1000/7 = {example}"), Pick::Digits(i)));
                 }
             }
+            Source::Order => {
+                add("BEDMAS", Item::new("BEDMAS", "left to right: 8/2(2+2) = 16", Pick::Order(false)));
+                add("PEMDAS", Item::new("PEMDAS", "2(2+2) first: 8/2(2+2) = 1", Pick::Order(true)));
+            }
             Source::Classes(purpose, _) => {
                 for class in &self.library.classes {
                     let count = match self.library.in_class(class).count() {
@@ -1759,6 +1769,7 @@ impl App {
         match p.source {
             Source::Themes(now) if p.query.is_empty() => p.selected = now,
             Source::Digits if p.query.is_empty() => p.selected = self.settings.digits,
+            Source::Order if p.query.is_empty() => p.selected = usize::from(self.settings.pemdas),
             _ => {}
         }
         if let Source::Classes(purpose, start) = &p.source {
@@ -1801,6 +1812,13 @@ impl App {
                 self.say(format!("Digits in answers: {}", DIGITS[digits].0.to_lowercase()));
                 self.keep_settings();
             }
+            Pick::Order(pemdas) => {
+                self.settings.pemdas = pemdas;
+                // A grey answer from before could be wrong now.
+                self.sum = None;
+                self.say(format!("Order of operations: {}", if pemdas { "PEMDAS" } else { "BEDMAS" }));
+                self.keep_settings();
+            }
             Pick::NameClass(purpose) => {
                 self.ask(Question::NewClass(Some(purpose)), "New class", "Name", "Next");
             }
@@ -1841,7 +1859,7 @@ fn edit_line(text: &mut String, key: KeyEvent) -> bool {
 
 fn works_from_home(command: Command) -> bool {
     use Command::*;
-    matches!(command, NewNote | OpenNote | SearchAll | NewClass | Theme | Digits | GreyAnswers | Folder | Save | Sync | Usb | Smaller | Bigger
+    matches!(command, NewNote | OpenNote | SearchAll | NewClass | Theme | Digits | Order | GreyAnswers | Folder | Save | Sync | Usb | Smaller | Bigger
         | Dimmer | Brighter | Wifi | Sleep | PowerOff | Menu | Home | Quit)
 }
 
@@ -2752,6 +2770,26 @@ mod tests {
         d.keys("2 dec<Enter>1000/7 =<Tab><Enter>1/7 to 3 decimal places =<Tab>");
         assert_eq!(d.app.ed.text(), "1000/7 = 142.8571429\n1000/7 = 142.86\n1/7 to 3 decimal places = 0.143");
         assert_eq!(DIGITS[Settings::load(d._dir.path().join("settings"), PathBuf::new()).digits].0, "2 decimal places");
+    }
+
+    #[test]
+    fn choosing_the_order_of_operations() {
+        if !has_qalc() {
+            return;
+        }
+        let mut d = desk(&[]);
+        d.app.run(Command::Order);
+        let screen = d.draw();
+        assert!(screen.contains("8/2(2+2) = 16 ") && screen.contains("8/2(2+2) = 1 "), "{screen}");
+        d.keys("<Enter>8/2(2+2) =<Tab><Enter>");
+        d.app.run(Command::Order);
+        d.keys("pem<Enter>8/2(2+2) =<Tab><Enter>");
+        assert_eq!(d.app.ed.text(), "8/2(2+2) = 16\n8/2(2+2) = 1\n");
+        assert!(Settings::load(d._dir.path().join("settings"), PathBuf::new()).pemdas);
+        // It starts on the one in use.
+        d.app.run(Command::Order);
+        d.keys("<Enter>");
+        assert!(d.app.settings.pemdas);
     }
 
     #[test]

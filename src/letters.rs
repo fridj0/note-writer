@@ -59,6 +59,8 @@ pub struct How {
     pub constants: bool,
     /// The letter that all of this is the value of, if there is one.
     pub value_of: Option<String>,
+    /// See `Calc::pemdas`.
+    pub pemdas: bool,
 }
 
 /// A sum, ready for qalc.
@@ -699,17 +701,30 @@ impl Reader<'_> {
                 let in_order = |s: &Split| {
                     number && s.number || only_numbers(&t.text[from..s.end]) && (only_numbers(top) || only_numbers(bottom))
                 };
-                match right.split {
-                    Some(split) if in_order(&split) => {
-                        if split.things == 1 && self.deep == 0 && !top.contains(['/', '÷']) {
-                            let (first, after) = (t.text[from..split.end].trim(), t.text[split.end..t.at].trim());
-                            let sum = after.starts_with('(') && only_numbers(after);
-                            self.out.note = Some(if sum { format!("Read as ({top}/{first}) × {after}") } else { "Read as (1/2)x, not 1/(2x)".to_owned() });
-                        }
+                let split = right.split.filter(in_order);
+                // With PEMDAS as well, 1/2mv² and 4/3πr³ start with a fraction.
+                let together = self.how.pemdas && only_numbers(bottom);
+                if let Some(split) = &split
+                    && split.things == 1
+                    && self.deep == 0
+                    && !top.contains(['/', '÷'])
+                {
+                    let (first, after) = (t.text[from..split.end].trim(), t.text[split.end..t.at].trim());
+                    let sum = after.starts_with('(') && only_numbers(after);
+                    self.out.note = Some(if together {
+                        format!("Read as {top}/({first} × {after})")
+                    } else if sum {
+                        format!("Read as ({top}/{first}) × {after}")
+                    } else {
+                        "Read as (1/2)x, not 1/(2x)".to_owned()
+                    });
+                }
+                match split.filter(|_| !together) {
+                    Some(split) => {
                         out = format!("{out}/{}*{}", split.first, split.after);
                         self.out.special = true;
                     }
-                    _ => out = format!("{out}/{}", right.text),
+                    None => out = format!("{out}/{}", right.text),
                 }
                 number = false;
             } else {

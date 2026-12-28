@@ -20,20 +20,26 @@ struct Asked<'t> {
     how: How,
 }
 
-fn asked<'t>(line: &'t str, above: &str) -> Asked<'t> {
-    let mut letters = Letters::above(above);
-    let mut parts = letters::parts(line);
-    let last = strip_label(parts.pop().unwrap_or_default());
-    for part in parts {
-        letters.add(part);
-    }
-    let sign = last.char_indices().rfind(|(_, c)| "=≈".contains(*c));
-    let tail = sign.map_or(last, |(at, c)| last[at + c.len_utf8()..].trim());
-    let value_of = sign.and_then(|(at, _)| only_name(last[..at].rsplit(char::is_whitespace).find(|w| !w.is_empty())?));
-    Asked { letters, tail, equation: sign.is_some(), how: How { loose: sign.is_some(), value_of, ..How::default() } }
-}
-
 impl Calc {
+    /// How to read a sum that was typed.
+    fn how(&self) -> How {
+        How { pemdas: self.pemdas, ..How::default() }
+    }
+
+    /// Take `line` apart, given the text `above` it.
+    fn asked<'t>(&self, line: &'t str, above: &str) -> Asked<'t> {
+        let mut letters = Letters::above(above);
+        let mut parts = letters::parts(line);
+        let last = strip_label(parts.pop().unwrap_or_default());
+        for part in parts {
+            letters.add(part);
+        }
+        let sign = last.char_indices().rfind(|(_, c)| "=≈".contains(*c));
+        let tail = sign.map_or(last, |(at, c)| last[at + c.len_utf8()..].trim());
+        let value_of = sign.and_then(|(at, _)| only_name(last[..at].rsplit(char::is_whitespace).find(|w| !w.is_empty())?));
+        Asked { letters, tail, equation: sign.is_some(), how: How { loose: sign.is_some(), value_of, ..self.how() } }
+    }
+
     /// What to put after the "=" that `line` ended with, given the text `above` it.
     /// None if it doesn't ask for anything.
     pub fn finish(&self, line: &str, above: &str) -> Option<Worked> {
@@ -54,7 +60,7 @@ impl Calc {
         }
         let (line, calc) = self.rounded_to(line);
         let line = line.trim_end();
-        let asked = asked(line, above);
+        let asked = self.asked(line, above);
         let tail = asked.tail;
         if calc.strict {
             // 3.14159 to 2 decimal places, perhaps with a unit.
@@ -166,7 +172,7 @@ impl Calc {
         if !line.ends_with(|c: char| c.is_alphanumeric() || ")}!%°²³|π".contains(c) || script::kind(c).is_some()) {
             return None;
         }
-        let asked = asked(line, above);
+        let asked = self.asked(line, above);
         let tail = asked.tail;
         if tail.is_empty() || only_name(tail).is_some() && !asked.equation || quantity(tail, &asked).is_some() || known::zero_over_zero(tail) {
             return None;
@@ -235,7 +241,7 @@ impl Calc {
         }
         let (sum, calc) = self.rounded_to(sum);
         let several = letters::parts(sum).iter().rev().skip(1).any(|p| p.contains('='));
-        let mut asked = if several { asked(sum, above) } else { Asked { letters: Letters::above(above), tail: sum, equation: false, how: How::default() } };
+        let mut asked = if several { self.asked(sum, above) } else { Asked { letters: Letters::above(above), tail: sum, equation: false, how: self.how() } };
         asked.how.loose = true;
         let asked = asked;
         let (letters, tail) = (&asked.letters, asked.tail);
@@ -330,7 +336,7 @@ impl Calc {
     /// Work out a sum without letters that stand for something. Every way of asking for one ends up here
     /// or in `with_letters`, which read it alike: qalc alone would make 8/2(2+2) 1 and not 16.
     fn plain_sum(&self, sum: &str) -> Worked {
-        match Letters::default().read(sum, How::default()) {
+        match Letters::default().read(sum, self.how()) {
             Some(read) if read.special && read.unknown.is_empty() => self.numbers(&read, sum),
             _ => self.calculate(sum),
         }
@@ -404,7 +410,7 @@ impl Calc {
 
     /// The value that `name` was given, worked out.
     fn value(&self, name: &str, at: usize, text: &str, letters: &Letters) -> Option<Worked> {
-        let how = How { without: Some(at), loose: true, value_of: only_name(name), ..How::default() };
+        let how = How { without: Some(at), loose: true, value_of: only_name(name), ..self.how() };
         let read = letters.read(text, how.clone())?;
         let as_typed = || Answer::new(name.trim(), text);
         if read.unknown.is_empty() {
@@ -432,7 +438,7 @@ impl Calc {
     fn solve(&self, name: &str, at: Option<usize>, equation: &str, letters: &Letters) -> Option<Worked> {
         let name = name.trim();
         let target = only_name(name)?;
-        let how = How { target: Some(target), without: at, loose: true, ..How::default() };
+        let how = How { target: Some(target), without: at, loose: true, ..self.how() };
         let mut read = letters.read(equation, how.clone())?;
         read.stand_in(name)?;
         if read.unknown.len() > 1
@@ -525,7 +531,7 @@ impl Calc {
         let mut names = vec![name.trim().to_owned()];
         let mut sums = Vec::new();
         for equation in letters.equations.iter().rev().take(6) {
-            let how = How { target: only_name(name), loose: true, ..How::default() };
+            let how = How { target: only_name(name), loose: true, ..self.how() };
             let Some(read) = numbers.read(equation, how) else { continue };
             if !read.sum.contains('=') || !read.unknown.iter().any(|n| names.iter().any(|m| only_name(m) == only_name(n))) {
                 continue;
@@ -559,7 +565,7 @@ impl Calc {
     /// Solve an equation for the one letter in it that isn't known. None if that doesn't need
     /// anything from the lines above.
     fn equation(&self, text: &str, letters: &Letters) -> Option<Worked> {
-        let read = letters.read(text, How { loose: true, ..How::default() })?;
+        let read = letters.read(text, How { loose: true, ..self.how() })?;
         if read.unknown.len() == 1 {
             return self.solve(&read.unknown[0], None, text, letters);
         }
@@ -578,7 +584,7 @@ impl Calc {
         let after = |words: &str| lower.starts_with(words).then(|| line[words.len()..].trim());
         for (words, how) in [("factor ", "factor"), ("factorise ", "factor"), ("factorize ", "factor"), ("prime factors of ", "factor"), ("expand ", ""), ("simplify ", "")] {
             let Some(formula) = after(words).filter(|f| !f.contains('=')) else { continue };
-            let read = Letters::default().read(formula, How { loose: true, ..How::default() })?;
+            let read = Letters::default().read(formula, How { loose: true, ..self.how() })?;
             if read.unknown.is_empty() {
                 // 12 is 2² × 3.
                 let whole = how == "factor" && formula.bytes().all(|b| b.is_ascii_digit());
@@ -595,7 +601,7 @@ impl Calc {
             // "x^2 at x = 3"
             let (formula, place) = formula.rsplit_once(" at ").map_or((formula, None), |(f, place)| (f.trim(), Some(place)));
             let formula = formula.split_once('=').map_or(formula, |(_, f)| f.trim());
-            let read = Letters::default().read(formula, How { loose: true, ..How::default() })?;
+            let read = Letters::default().read(formula, How { loose: true, ..self.how() })?;
             if read.unknown.is_empty() {
                 return Some(Ok(Answer::new(&format!("derivative of {formula}"), "0")));
             }
@@ -621,14 +627,14 @@ impl Calc {
             };
             let by = formula.rsplit_once(" d").filter(|(_, by)| by.chars().count() == 1);
             let (formula, by) = by.map_or((formula.trim(), None), |(formula, by)| (formula.trim(), Some(by)));
-            let read = Letters::default().read(formula, How { loose: true, ..How::default() })?;
+            let read = Letters::default().read(formula, How { loose: true, ..self.how() })?;
             let only = read.unknown.first().filter(|_| read.unknown.len() == 1);
             let by = by.and_then(|by| read.stand_in(by)).or_else(|| read.stand_in("x")).or_else(|| read.stand_in(only?))?;
             let calc = Calc { names: read.unknown.clone(), ..self.clone() };
             let Some((from, to)) = ends else {
                 return calc.symbolic(&format!("integrate({}, undefined, undefined, {by})", read.sum), &format!("integral of {formula}"));
             };
-            let end = |text: &str| Letters::default().read(text.trim(), How { loose: true, constants: true, ..How::default() }).map(|r| r.sum);
+            let end = |text: &str| Letters::default().read(text.trim(), How { loose: true, constants: true, ..self.how() }).map(|r| r.sum);
             let sum = format!("integrate({}, {}, {}, {by})", read.sum, end(from)?, end(to)?);
             return calc.symbolic(&sum, &format!("integral of {formula} from {} to {}", from.trim(), to.trim()));
         }
@@ -636,7 +642,7 @@ impl Calc {
             let Some(formula) = after(words).filter(|f| !f.contains('=')) else { continue };
             let nothing = Letters::default();
             let equation = format!("{formula} = 0");
-            let read = nothing.read(&equation, How { loose: true, ..How::default() })?;
+            let read = nothing.read(&equation, How { loose: true, ..self.how() })?;
             return self.solve(read.unknown.first()?, None, &equation, &nothing);
         }
         let solve = after("solve ");
@@ -657,7 +663,7 @@ impl Calc {
             if !name.is_empty() {
                 return self.solve(only_name(name).is_some().then_some(name)?, None, equation, &nothing);
             }
-            let read = nothing.read(equation, How { loose: true, ..How::default() })?;
+            let read = nothing.read(equation, How { loose: true, ..self.how() })?;
             return self.solve(read.unknown.first()?, None, equation, &nothing);
         }
         // "x in terms of y", with an equation above.
@@ -743,7 +749,7 @@ impl Calc {
                 None => vec![(typed.clone(), Some("plain")), (format!("{typed} to base"), None)],
             };
             for (sum, variation) in tries {
-                let worked = calc::prepared(&sum).and_then(|sum| self.qalc(&sum, variation)).and_then(|out| understand(&out));
+                let worked = calc::prepared(&sum, self.pemdas).and_then(|sum| self.qalc(&sum, variation)).and_then(|out| understand(&out));
                 if let Ok(worked) = worked && worked.plain() && differs(&worked.answer) {
                     return answer(worked.answer);
                 }
@@ -1390,6 +1396,48 @@ mod tests {
         check(sums, |calc, line, above| Some(calc.work_out(line, above)));
         finishes("so the answer is 8/2(2+2) => 16");
         check("so the answer is 8/2(2+2) => 16", |calc, line, above| calc.glance(line, above).map(Ok));
+    }
+
+    #[test]
+    fn follows_pemdas_if_chosen() {
+        let sums = r"
+            8/2(2+2) => 1
+            8 ÷ 2(2+2) => 1
+            8/2*(2+2) => 16
+            8/2*4 => 16
+            (3+5)/2(2+2) => 1
+            8/(2)(4) => 1
+            8/-2(2+2) => -1
+            12/3(2)/4(5) => 0.1
+            36/2(3)^2 => 2
+            10 - 2(3) => 4
+            100 - 8/2(2+2) + 1 => 100
+            8/2√4 => 2
+            $8/2(2+2) => $1
+            100 km / 2(4) => 12.5 km
+            8/2(2+2) to 2 decimal places => 1.00
+            20% of 80/2(2+2) => 2
+            5 plus 8/2(2+2) => 6
+            half of 8 => 4
+            x = 8 | x/2(2+2) => 1
+            r = 5 cm | 4/3πr³ => 523.5987756 cm³
+            10 km / 2 h => 5 km/h
+            4.184 J/g·K * 100 g * 20 K => 8368 J
+            v = 10 m/s | g = 9.8 m/s² | v²/2g => 5.102040816 m
+            m = 2 kg | v = 3 m/s | ½mv² => 9 J
+            ";
+        let pemdas = |calc: &Calc| Calc { pemdas: true, ..calc.clone() };
+        check(sums, |calc, line, above| pemdas(calc).finish(&format!("{line} "), above));
+        check(sums, |calc, line, above| pemdas(calc).glance(line, above).map(Ok));
+        check(sums, |calc, line, above| Some(pemdas(calc).work_out(line, above)));
+        // Formulas are the same either way.
+        let formulas = r"
+            x = 4 | y = 8/2(x) | y => 16
+            C = 20 | F = 9/5C + 32 | F => 68
+            KE = 1/2mv² | m = 2 kg | v = 3 m/s | KE => 9 J
+            ";
+        check(formulas, |calc, line, above| pemdas(calc).finish(&format!("{line} "), above));
+        check(formulas, |calc, line, above| Some(pemdas(calc).work_out(line, above)));
     }
 
     #[test]

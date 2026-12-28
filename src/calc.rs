@@ -85,6 +85,9 @@ pub struct Calc {
     pub strict: bool,
     /// What the letters in the sum are called, if it has any.
     pub names: Vec<String>,
+    /// Whether to multiply numbers without a sign between them before dividing, so that 8/2(2+2) is 1.
+    /// Otherwise that's done from left to right, and it's 16. Formulas with letters are read alike.
+    pub pemdas: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -497,7 +500,8 @@ fn reword(sum: &str) -> (String, bool) {
 }
 
 /// Rewrite the symbols that qalc would read differently from how they're written at school.
-fn tidy(sum: &str) -> Result<String, String> {
+/// See `Calc::pemdas` for that.
+fn tidy(sum: &str, pemdas: bool) -> Result<String, String> {
     let chars: Vec<char> = sum.trim().chars().collect();
     let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
     let mut out = String::new();
@@ -549,7 +553,7 @@ fn tidy(sum: &str) -> Result<String, String> {
             }
             '(' => {
                 // Without the sign, qalc would take 8/2(2+2) as 8/(2*(2+2)).
-                if out.contains(['/', '÷']) && times_bracket(&out, &chars[i + 1..]) {
+                if !pemdas && out.contains(['/', '÷']) && times_bracket(&out, &chars[i + 1..]) {
                     out.push('*');
                 }
                 open.push((before.is_some_and(char::is_alphanumeric) && !digit(i.wrapping_sub(1)), String::new()));
@@ -805,7 +809,7 @@ impl Calc {
         let sum = &degrees(&fractions(sum));
         let (filled, about, only_a_name) = known::fill_in(sum);
         let (worded, mixed) = reword(&filled);
-        let mut ready = repeated_units(&tidy(&worded)?);
+        let mut ready = repeated_units(&tidy(&worded, self.pemdas)?);
         if mixed {
             let mut answer = understand(&self.qalc(&ready, Some("mixed"))?)?;
             answer.answer = answer.answer.replace(" + ", " ");
@@ -1253,8 +1257,8 @@ fn uses_units_of(sum: &str, answer: &str) -> bool {
 }
 
 /// `sum` the way qalc takes it.
-pub fn prepared(sum: &str) -> Result<String, String> {
-    Ok(repeated_units(&tidy(&reword(&known::fill_in(sum).0).0)?))
+pub fn prepared(sum: &str, pemdas: bool) -> Result<String, String> {
+    Ok(repeated_units(&tidy(&reword(&known::fill_in(sum).0).0, pemdas)?))
 }
 
 pub fn understand(out: &str) -> Result<Answer, String> {
@@ -1545,12 +1549,13 @@ mod tests {
             ("1/2 + sin(1)", "1/2 + sin(1)"),
             ("10 J / 5 (kg)", "10 J / 5 (kg)"),
         ] {
-            assert_eq!(tidy(sum).unwrap(), tidied);
+            assert_eq!(tidy(sum, false).unwrap(), tidied);
         }
-        assert_eq!(tidy("12 in x 4 in").unwrap(), "12 in * 4 in");
-        assert_eq!(tidy("2^{3/2").unwrap(), "2^(3/2)");
-        assert!(tidy("H₂ + 1").is_err() && tidy("3) + 2").is_err());
-        assert_eq!(tidy("5²^3").unwrap(), "5^(2)^3");
+        assert_eq!(tidy("12 in x 4 in", false).unwrap(), "12 in * 4 in");
+        assert_eq!(tidy("2^{3/2", false).unwrap(), "2^(3/2)");
+        assert!(tidy("H₂ + 1", false).is_err() && tidy("3) + 2", false).is_err());
+        assert_eq!(tidy("5²^3", false).unwrap(), "5^(2)^3");
+        assert_eq!(tidy("8/2(2+2)", true).unwrap(), "8/2(2+2)");
     }
 
     #[test]

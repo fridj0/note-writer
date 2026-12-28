@@ -81,8 +81,8 @@ It also remembers what you wrote higher up in the same note:
 For bigger things, open Edit > Calculator (Ctrl+K). It takes the same sums, and whole equations
 such as `x^2 = 4`. Enter works it out, and Enter again puts it in the note.
 
-Edit > Digits in answers sets how long answers are, and Edit > Grey answers turns the grey ones on
-or off.
+Edit > Digits in answers sets how long answers are, Edit > Order of operations switches between
+BEDMAS and PEMDAS, and Edit > Grey answers turns the grey ones on or off.
 
 It uses `qalc`, from the `libqalculate` package. Three things to know:
 
@@ -90,7 +90,9 @@ It uses `qalc`, from the `libqalculate` package. Three things to know:
 - Angles are in radians unless you say degrees: `sin(30 deg)`.
 - Sums follow BEDMAS, with dividing and multiplying done from left to right: `8/2(2+2)` is 16, and
   `1/2x` is half of x. Write `1/(2x)` if you mean that instead. Only with letters above and below,
-  as in `v²/2g`, does the bottom stay together.
+  as in `v²/2g`, does the bottom stay together. With PEMDAS chosen, numbers multiplied without
+  a sign go first, so `8/2(2+2)` is 1. Sums with every sign written (`8/2*4`) and formulas with
+  letters (`1/2mv²`) come out the same either way.
 
 It knows about 50 constants by name, mostly from physics and chemistry: the gas, Planck,
 Stefan-Boltzmann and Rydberg constants, the electron, proton and muon mass, the Bohr radius, the

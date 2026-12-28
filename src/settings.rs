@@ -31,6 +31,8 @@ pub struct Settings {
     pub theme: usize,
     /// Which of the `DIGITS`.
     pub digits: usize,
+    /// Whether sums follow PEMDAS instead of BEDMAS. See `Calc::pemdas`.
+    pub pemdas: bool,
     /// Whether to show answers in grey while typing.
     pub grey: bool,
     /// Where the notes are, if that was chosen in nw.
@@ -40,13 +42,14 @@ pub struct Settings {
 impl Settings {
     /// Anything missing or odd is left as normal.
     pub fn load(file: PathBuf, home: PathBuf) -> Settings {
-        let mut s = Settings { theme: 0, digits: 0, grey: true, notes: None, file, home };
+        let mut s = Settings { theme: 0, digits: 0, pemdas: false, grey: true, notes: None, file, home };
         for line in fs::read_to_string(&s.file).unwrap_or_default().lines() {
             let Some((key, value)) = line.split_once('=') else { continue };
             let value = value.trim();
             match key.trim() {
                 "theme" => s.theme = THEMES.iter().position(|t| t.name.eq_ignore_ascii_case(value)).unwrap_or(0),
                 "digits" => s.digits = DIGITS.iter().position(|(_, kept, _)| *kept == value).unwrap_or(0),
+                "order" => s.pemdas = value.eq_ignore_ascii_case("pemdas"),
                 "grey answers" => s.grey = value != "off",
                 "notes" if !value.is_empty() => s.notes = Some(value.into()),
                 _ => {}
@@ -57,9 +60,10 @@ impl Settings {
 
     pub fn save(&self) -> io::Result<()> {
         let mut out = format!(
-            "theme={}\ndigits={}\ngrey answers={}\n",
+            "theme={}\ndigits={}\norder={}\ngrey answers={}\n",
             THEMES[self.theme].name,
             DIGITS[self.digits].1,
+            if self.pemdas { "pemdas" } else { "bedmas" },
             if self.grey { "on" } else { "off" },
         );
         if let Some(notes) = &self.notes {
@@ -109,14 +113,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("nw/settings");
         let mut s = Settings::load(file.clone(), dir.path().to_owned());
-        assert_eq!((s.theme, s.digits, s.grey, s.notes.clone()), (0, 0, true, None));
-        (s.theme, s.digits, s.grey, s.notes) = (3, 4, false, Some("/tmp/a=b c".into()));
+        assert_eq!((s.theme, s.digits, s.pemdas, s.grey, s.notes.clone()), (0, 0, false, true, None));
+        (s.theme, s.digits, s.pemdas, s.grey, s.notes) = (3, 4, true, false, Some("/tmp/a=b c".into()));
         s.save().unwrap();
         assert_eq!(Settings::load(file.clone(), dir.path().to_owned()), s);
         // By hand, and wrong.
-        fs::write(&file, "theme = no such thing\ndigits=99\nwhat\n=\ngrey answers = off\nnotes=\n").unwrap();
+        fs::write(&file, "theme = no such thing\ndigits=99\norder=\nwhat\n=\ngrey answers = off\nnotes=\n").unwrap();
         let s = Settings::load(file, dir.path().to_owned());
-        assert_eq!((s.theme, s.digits, s.grey, s.notes), (0, 0, false, None));
+        assert_eq!((s.theme, s.digits, s.pemdas, s.grey, s.notes), (0, 0, false, false, None));
     }
 
     #[test]
