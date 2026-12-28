@@ -150,8 +150,21 @@ const EGGS: &[Entry] = &[
     offered("close to the edge", "", ", down by a river"),
     offered("the dark side of", "", "the Moon"),
     egg("tarkus", "", "Half armadillo, half tank."),
-    offered("neil peart|carl palmer|john bonham|jeff beck|freddie mercury|michael jackson|alex lifeson", "", "is King"),
-    offered("anika nilles|karen carpenter|jennifer batten", "", "is Queen"),
+    offered(
+        "neil peart|carl palmer|john bonham|jeff beck|freddie mercury|michael jackson|alex lifeson|\
+         terry bozzio|tony levin|robert fripp|bill bruford|adrian belew|john wetton|geddy lee|keith emerson|\
+         greg lake|chris squire|david gilmour|buddy rich|gavin harrison|danny carey|vinnie colaiuta|\
+         mike portnoy|allan holdsworth|frank zappa|b.b. king|bb king|carole king",
+        "",
+        "is King",
+    ),
+    offered(
+        "anika nilles|karen carpenter|jennifer batten|tal wilkenfeld|rhonda smith|sheila e|\
+         cindy blackman santana|cindy blackman|viola smith|carol kaye|sister rosetta tharpe|nancy wilson|\
+         orianthi|kate bush|annie haslam|aretha franklin|brian may|roger taylor|john deacon",
+        "",
+        "is Queen",
+    ),
     // xkcd
     egg("import antigravity", "", "You're flying!"),
     egg("someone is wrong on the internet", "", "This is important. Bed can wait."),
