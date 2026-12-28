@@ -307,6 +307,8 @@ pub struct App {
     /// Jump the screen to the cursor instead of scrolling just enough.
     pub center: bool,
     pub done: bool,
+    /// Whether to end by pretending to crash. Everything is saved by then.
+    pub crashed: bool,
     /// Rows a page up or down should move by.
     pub page: usize,
     console: Option<Console>,
@@ -420,6 +422,7 @@ impl App {
             last_change: Instant::now(),
             retry_save: None,
             quit_anyway: false,
+            crashed: false,
             busy: false,
             cursors: HashMap::new(),
             words: None,
@@ -592,6 +595,15 @@ impl App {
         }
         // Losing this only means nw forgets which note was open.
         let _ = write_atomic(&self.state_file, out.as_bytes());
+    }
+
+    /// What 0/0 does: "crash", but only once the note is safely saved.
+    fn crash(&mut self) {
+        if self.save() {
+            self.save_state();
+            self.crashed = true;
+            self.done = true;
+        }
     }
 
     /// Switch to another note, saving this one first.
@@ -850,6 +862,11 @@ impl App {
                             self.say(format!("There's no {} {c}, so this stays as you typed it", script.name()));
                         }
                         if c == '=' {
+                            // Only when it's typed: erasing back to it shouldn't do this again.
+                            let line = &self.ed.text()[self.ed.line_start(at)..at];
+                            if calc::find(line).is_some_and(known::zero_over_zero) {
+                                return self.crash();
+                            }
                             self.work_out_line();
                         } else if answered && let Some(sum) = &mut self.sum {
                             sum.at = (self.ed.revision(), self.ed.cursor());
@@ -923,6 +940,9 @@ impl App {
                 self.script = None;
                 self.ed.insert_str(&answer.after(&ask.input));
                 return self.edited();
+            }
+            if known::zero_over_zero(&ask.input) {
+                self.crash();
             }
             match calc::work_out(&ask.input, &self.calc_folder()) {
                 Ok(worked) => *answer = Some(worked),
@@ -2075,6 +2095,41 @@ mod tests {
         d.keys("^q");
         assert!(d.app.done);
         assert_eq!(d.read("a/one.md"), "new first");
+    }
+
+    #[test]
+    fn zero_over_zero_saves_before_it_crashes() {
+        for sum in ["0/0=", "so 0 / 0 =", "- 0.0/0 ="] {
+            let mut d = desk(&[("one.md", "")]);
+            d.keys(&format!("^oone<Enter>words<Enter>{sum}"));
+            assert!(d.app.done && d.app.crashed, "{sum}");
+            assert_eq!(d.read("one.md"), format!("words\n{sum}"));
+        }
+        let direct_only = ["1+0/0=", "5*0/0=", "0/0*3=", "0/0/5=", "(1-1)/0=", "0/(2-2)=", "sin(0)/0=", "f(0)/0=", "x0/0=",
+            "x+0/0=", "x + 0/0 =", "x * 0/0 =", "2 x 0/0 =", "- 1 - 0/0 =", "y = 3 + 0/0 =", "sqrt(0/0)=", "0/0 + 1 ="];
+        for fine in ["0/5=", "5/0=", "10/0=", "0/0.5=", "0/0 x"].into_iter().chain(direct_only) {
+            let mut d = desk(&[("one.md", "")]);
+            d.keys(&format!("^oone<Enter>{fine}"));
+            assert!(!d.app.done && !d.app.crashed, "{fine}");
+        }
+        // Opening the note again, or erasing back to the "=", doesn't do it again.
+        let mut d = desk(&[("one.md", "0/0=")]);
+        d.keys("^oone<Enter><End>x<Back>");
+        assert!(!d.app.done);
+        // In the box, it leaves the note as it was.
+        d.keys("!^k0/0<Enter>");
+        assert!(d.app.done && d.app.crashed);
+        assert_eq!(d.read("one.md"), "0/0=!");
+        // If the note can't be saved, it stays open.
+        let mut d = desk(&[("one.md", "")]);
+        d.keys("^oone<Enter>new ");
+        fs::remove_file(d.root.join("one.md")).unwrap();
+        fs::create_dir(d.root.join("one.md")).unwrap();
+        d.keys("0/0=");
+        assert!(!d.app.done && !d.app.crashed && d.draw().contains("Couldn't save"));
+        d.keys("^k0/0<Enter>");
+        assert!(!d.app.done && !d.app.crashed);
+        assert_eq!(d.app.ed.text(), "new 0/0=");
     }
 
     #[test]

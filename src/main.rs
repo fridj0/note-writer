@@ -61,7 +61,12 @@ fn main() -> ExitCode {
         _ => {}
     }
     match start(file.map(PathBuf::from)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::SUCCESS,
+        Ok(true) => {
+            // Not a real crash. It looks like one because someone asked for 0/0.
+            eprintln!("Segmentation fault (core dumped)");
+            ExitCode::from(139)
+        }
         Err(e) => {
             eprintln!("nw: {e}");
             ExitCode::FAILURE
@@ -69,7 +74,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn start(file: Option<PathBuf>) -> Result<(), String> {
+/// Runs nw until it is closed. Says whether it should look like a crash.
+fn start(file: Option<PathBuf>) -> Result<bool, String> {
     let home = env::home_dir().ok_or("couldn't find your home folder")?;
     let set = |name: &str| env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let root = set("NW_DIR").unwrap_or_else(|| home.join("notes"));
@@ -93,11 +99,12 @@ fn start(file: Option<PathBuf>) -> Result<(), String> {
         let _ = execute!(stdout(), DisableBracketedPaste);
     }
     ratatui::restore();
-    result.unwrap_or_else(|_| {
+    let result = result.unwrap_or_else(|_| {
         // A bug in nw shouldn't cost any writing.
         app.save();
         Err("something went wrong, sorry. Your note was saved first if it could be".into())
-    })
+    });
+    result.map(|()| app.crashed)
 }
 
 fn run(

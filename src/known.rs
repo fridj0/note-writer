@@ -313,6 +313,12 @@ fn count(text: &str) -> (usize, f64) {
     (digits.iter().map(|c| c.len_utf8()).sum(), number.parse().unwrap_or(1.0))
 }
 
+/// Whether a sum is nothing but 0/0.
+pub fn zero_over_zero(sum: &str) -> bool {
+    let zero = |s: &str| s.trim().parse() == Ok(0.0);
+    sum.split_once(['/', '÷']).is_some_and(|(top, bottom)| zero(top) && zero(bottom))
+}
+
 /// Answers that don't need qalc, for what `line` ends with.
 pub fn answer(line: &str) -> Option<Answer> {
     let line = line.trim();
