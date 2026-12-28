@@ -152,7 +152,7 @@ const EGGS: &[Entry] = &[
     egg("tarkus", "", "Half armadillo, half tank."),
     offered(
         "neil peart|carl palmer|john bonham|jeff beck|freddie mercury|michael jackson|alex lifeson|\
-         terry bozzio|tony levin|robert fripp|bill bruford|adrian belew|john wetton|geddy lee|keith emerson|\
+         terry bozzio|tony levin|robert fripp|bill bruford|adrian belew|john wetton|michael giles|geddy lee|keith emerson|\
          greg lake|chris squire|david gilmour|buddy rich|gavin harrison|danny carey|vinnie colaiuta|\
          mike portnoy|allan holdsworth|frank zappa|b.b. king|bb king|carole king",
         "",
