@@ -922,12 +922,12 @@ impl Calc {
         Ok(answer)
     }
 
-    /// The first digits of a factorial that would take qalc too long to work out in full.
+    /// The first digits of a factorial that could take qalc too long to work out in full.
     ///
-    /// This is Stirling's series, which gets better as the number grows: past a million it's right to
+    /// This is Stirling's series, which gets better as the number grows: from here on it's right to
     /// more than 60 digits. The power of ten takes up some of the digits it's worked out with.
     fn huge_factorial(&self, sum: &str, ready: &str) -> Option<Result<Answer, String>> {
-        const EXACT_UP_TO: f64 = 1e6;
+        const EXACT_UP_TO: f64 = 1e5;
         const TOO_BIG_FROM: f64 = 1e30;
         let mut whole = ready.trim();
         while whole.ends_with(')') && part_at_end(whole) == Some(0) {
@@ -945,7 +945,8 @@ impl Calc {
         }
         let n = format!("({of})");
         let log = format!(
-            "(({n}*ln({n})-{n}+ln(2*pi*{n})/2+1/(12*{n})-1/(360*{n}^3)+1/(1260*{n}^5)-1/(1680*{n}^7)+1/(1188*{n}^9))/ln(10))"
+            "(({n}*ln({n})-{n}+ln(2*pi*{n})/2+1/(12*{n})-1/(360*{n}^3)+1/(1260*{n}^5)-1/(1680*{n}^7)\
+             +1/(1188*{n}^9)-691/(360360*{n}^11)+1/(156*{n}^13))/ln(10))"
         );
         let calc = Calc { rounding: Some(Rounding::Digits(90)), ..self.clone() };
         let out = calc.qalc(&format!("[{n}, floor({log}), 10^({log}-floor({log}))]"), None).ok()?;
