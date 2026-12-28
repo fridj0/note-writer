@@ -597,12 +597,30 @@ impl App {
         let _ = write_atomic(&self.state_file, out.as_bytes());
     }
 
-    /// What 0/0 does: "crash", but only once the note is safely saved.
-    fn crash(&mut self) {
+    /// Where the "0/0 =" in front of the cursor is, if that's what was just typed.
+    fn typed_zero_over_zero(&self) -> Option<Range<usize>> {
+        let at = self.ed.cursor();
+        let start = self.ed.line_start(at);
+        let line = self.ed.text()[start..at].strip_suffix('=')?;
+        let sum = calc::find(line).filter(|sum| known::zero_over_zero(sum))?;
+        let before = line.trim_end().strip_suffix(sum)?;
+        Some(start + before.len()..at)
+    }
+
+    /// What 0/0 does: "crash", but only once the note is safely saved. It takes what was
+    /// `typed` with it, and leaves everything around that alone.
+    fn crash(&mut self, typed: Option<Range<usize>>) {
+        let erase = typed.is_some();
+        if let Some(typed) = typed {
+            self.ed.select(typed);
+            self.ed.delete();
+        }
         if self.save() {
             self.save_state();
             self.crashed = true;
             self.done = true;
+        } else if erase {
+            self.ed.undo();
         }
     }
 
@@ -863,11 +881,10 @@ impl App {
                         }
                         if c == '=' {
                             // Only when it's typed: erasing back to it shouldn't do this again.
-                            let line = &self.ed.text()[self.ed.line_start(at)..at];
-                            if calc::find(line).is_some_and(known::zero_over_zero) {
-                                return self.crash();
+                            match self.typed_zero_over_zero() {
+                                Some(typed) => self.crash(Some(typed)),
+                                None => self.work_out_line(),
                             }
-                            self.work_out_line();
                         } else if answered && let Some(sum) = &mut self.sum {
                             sum.at = (self.ed.revision(), self.ed.cursor());
                         }
@@ -942,7 +959,7 @@ impl App {
                 return self.edited();
             }
             if known::zero_over_zero(&ask.input) {
-                self.crash();
+                self.crash(None);
             }
             match calc::work_out(&ask.input, &self.calc_folder()) {
                 Ok(worked) => *answer = Some(worked),
@@ -2099,12 +2116,23 @@ mod tests {
 
     #[test]
     fn zero_over_zero_saves_before_it_crashes() {
-        for sum in ["0/0=", "so 0 / 0 =", "- 0.0/0 ="] {
-            let mut d = desk(&[("one.md", "")]);
-            d.keys(&format!("^oone<Enter>words<Enter>{sum}"));
-            assert!(d.app.done && d.app.crashed, "{sum}");
-            assert_eq!(d.read("one.md"), format!("words\n{sum}"));
+        for (before, sum) in [("", "0/0="), ("so ", "0 / 0 ="), ("- ", "0.0/0 ="), ("0/0 is odd: ", "0/0 ="), ("naïve H₂O, ", "0/0=")] {
+            // What was typed goes, and everything around it stays, on the same line too.
+            for after in ["", " is odd", "é 0/0 = 1", "="] {
+                let mut d = desk(&[("one.md", &format!("first\n{before}{after}\nlast 0/0 =\n"))]);
+                let right = "<Right>".repeat(before.chars().count());
+                d.keys(&format!("^oone<Enter><Down>{right}{sum}"));
+                assert!(d.app.done && d.app.crashed, "{before}{sum}{after}");
+                assert_eq!(d.read("one.md"), format!("first\n{before}{after}\nlast 0/0 =\n"));
+            }
         }
+        // Everything typed since the last save is kept, and an autosave of the sum is undone.
+        let mut d = desk(&[("one.md", "")]);
+        d.keys("^oone<Enter>new words<Enter>so 0/0 ^s");
+        assert_eq!(d.read("one.md"), "new words\nso 0/0 ");
+        d.keys("=");
+        assert!(d.app.crashed);
+        assert_eq!(d.read("one.md"), "new words\nso ");
         let direct_only = ["1+0/0=", "5*0/0=", "0/0*3=", "0/0/5=", "(1-1)/0=", "0/(2-2)=", "sin(0)/0=", "f(0)/0=", "x0/0=",
             "x+0/0=", "x + 0/0 =", "x * 0/0 =", "2 x 0/0 =", "- 1 - 0/0 =", "y = 3 + 0/0 =", "sqrt(0/0)=", "0/0 + 1 ="];
         for fine in ["0/5=", "5/0=", "10/0=", "0/0.5=", "0/0 x"].into_iter().chain(direct_only) {
@@ -2130,6 +2158,21 @@ mod tests {
         d.keys("^k0/0<Enter>");
         assert!(!d.app.done && !d.app.crashed);
         assert_eq!(d.app.ed.text(), "new 0/0=");
+    }
+
+    #[test]
+    fn typing_over_selected_text() {
+        for c in (' '..='~').chain(['é', '²', '÷']) {
+            for back in [false, true] {
+                let mut d = desk(&[("one.md", "one\ntwo three 5+5")]);
+                d.keys("^oone<Enter>");
+                d.app.ed.move_to(if back { 17 } else { 0 }, false);
+                d.app.ed.move_to(if back { 0 } else { 17 }, true);
+                d.app.key(KeyEvent::from(KeyCode::Char(c)));
+                assert_eq!(d.app.ed.text(), c.to_string());
+                assert!(!d.app.done);
+            }
+        }
     }
 
     #[test]
@@ -2359,7 +2402,7 @@ mod tests {
                     (KeyCode::Char(c), KeyModifiers::CONTROL)
                 }
                 _ => {
-                    let c = ['a', 'n', '2', ' ', '-', '#', '*', '`', '漢', '\u{301}', 'd', 'w'][next(12)];
+                    let c = ['a', 'n', '2', ' ', '-', '#', '*', '`', '漢', '\u{301}', 'd', 'w', '=', '/', '0'][next(15)];
                     (KeyCode::Char(c), KeyModifiers::NONE)
                 }
             };
