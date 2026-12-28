@@ -174,6 +174,7 @@ const EGGS: &[Entry] = &[
     egg("little bobby tables", "bobby tables", "Sanitise your database inputs."),
     offered("badgers badgers badgers badgers badgers badgers badgers badgers badgers badgers badgers badgers", "", "mushroom, mushroom!"),
     // School, maths and science
+    offered("pemdas", "", "is blasphemy"),
     egg(
         "will this be on the test",
         "is this on the test|will this be on the exam",

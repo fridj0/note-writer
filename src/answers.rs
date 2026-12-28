@@ -120,7 +120,7 @@ impl Calc {
             return Some(Ok(answer));
         }
         if let Some(sum) = found {
-            return keep(calc.calculate(sum)).map(Ok).or(problem.map(Err));
+            return keep(calc.plain_sum(sum)).map(Ok).or(problem.map(Err));
         }
         if let Some(answer) = known::answer(line).or_else(|| egg(line)) {
             return Some(Ok(answer));
@@ -194,7 +194,7 @@ impl Calc {
             let marks = sum.matches(['-', '/']).count();
             let alone = sum == tail && (asked.equation || !line.contains(", ") || !sum.ends_with('!'));
             let fine = if bare { alone && marks < 2 } else { !numbered && (works(sum) || sum == tail) };
-            return if fine && typed_quantity(sum).is_none() { self.calculate(sum).ok() } else { None };
+            return if fine && typed_quantity(sum).is_none() { self.plain_sum(sum).ok() } else { None };
         }
         if let Some(part) = suffixes(tail).filter(|part| works(part)).find_map(|part| self.with_values(asked, part)) {
             return part.ok();
@@ -256,10 +256,16 @@ impl Calc {
         if quantity(tail, &asked).is_some() && let Some(answer) = calc.other_units(tail) {
             return Ok(answer);
         }
+        // The "plus" of "5 plus (3)" isn't a letter or a unit.
+        let signs = ["plus", "minus", "times", "over", "divided"];
+        let worded = letters::plain_words(tail).iter().any(|w| signs.contains(w)) && words::symbols(tail).is_some_and(|(start, _)| start == 0);
+        if worded && let Some(Ok(answer)) = calc.in_words(tail).filter(|w| w.as_ref().is_ok_and(Answer::plain)) {
+            return Ok(answer);
+        }
         if let Some(Ok(answer)) = calc.with_letters(&asked, tail) {
             return Ok(answer);
         }
-        let worked = calc.calculate(tail);
+        let worked = calc.plain_sum(tail);
         if worked.is_err() && let Some(Ok(answer)) = calc.in_words(tail) {
             return Ok(answer);
         }
@@ -319,6 +325,15 @@ impl Calc {
         let known = |r: &Read| r.unknown.is_empty() && (r.given || r.constants && r.special);
         let read = read(false).filter(known).or_else(|| read(true).filter(|r| known(r) && r.given))?;
         Some(self.numbers(&read, text))
+    }
+
+    /// Work out a sum without letters that stand for something. Every way of asking for one ends up here
+    /// or in `with_letters`, which read it alike: qalc alone would make 8/2(2+2) 1 and not 16.
+    fn plain_sum(&self, sum: &str) -> Worked {
+        match Letters::default().read(sum, How::default()) {
+            Some(read) if read.special && read.unknown.is_empty() => self.numbers(&read, sum),
+            _ => self.calculate(sum),
+        }
     }
 
     /// Work out something that has no unknown letters left.
@@ -667,13 +682,9 @@ impl Calc {
 
     fn in_words(&self, line: &str) -> Option<Worked> {
         let (_, sum) = words::symbols(line)?;
-        let nothing = Letters::default();
         let worked = match typed_quantity(&sum) {
             Some(_) => self.other_units(&sum).or_else(|| Some(Answer::new(&sum, &with_symbols(&sum)))).map(Ok)?,
-            None => match nothing.read(&sum, How::default()) {
-                Some(read) if read.special => self.numbers(&read, &sum),
-                _ => self.calculate(&sum),
-            },
+            None => self.plain_sum(&sum),
         };
         Some(worked)
     }
@@ -1335,6 +1346,50 @@ mod tests {
             1,5 + 2 => -
             ",
         );
+    }
+
+    /// Dividing and multiplying go from left to right, whether or not there's a sign, and however it's asked.
+    #[test]
+    fn follows_bedmas() {
+        let sums = r"
+            8/2(2+2) => 16
+            8 / 2(2+2) => 16
+            8÷2(2+2) => 16
+            8/2*(2+2) => 16
+            6/2(1+2) => 9
+            1/2(4) => 2
+            (3+5)/2(2+2) => 16
+            8/(2)(4) => 16
+            8/-2(2+2) => -16
+            2*8/2/2(2) => 8
+            12/3(2)/4(5) => 10
+            4/2(3)^2 => 18
+            2^3(2) => 16
+            2^8/2(2) => 256
+            5!/2(3) => 180
+            10 - 2(3) => 4
+            100 - 8/2(2+2) + 1 => 85
+            8/2√4 => 8
+            sqrt(16)/2sqrt(4) => 4
+            8/2π => 12.56637061
+            $8/2(2+2) => $16
+            100 km / 2(4) => 200 km
+            8/2(2+2) to 2 decimal places => 16.00
+            20% of 8/2(2+2) => 3.2
+            5 plus 8/2(2+2) => 21
+            5 plus (12)(3)/12 => 8
+            10 minus (3) => 7
+            x = 8 | x/2(2+2) => 16
+            x = 4 | 8/2x => 16
+            10 km / 2 h => 5 km/h
+            4.184 J/g·K * 100 g * 20 K => 8368 J
+            v = 10 m/s | g = 9.8 m/s² | v²/2g => 5.102040816 m
+            ";
+        finishes(sums);
+        check(sums, |calc, line, above| calc.glance(line, above).map(Ok));
+        check(sums, |calc, line, above| Some(calc.work_out(line, above)));
+        finishes("so the answer is 8/2(2+2) => 16");
+        check("so the answer is 8/2(2+2) => 16", |calc, line, above| calc.glance(line, above).map(Ok));
     }
 
     #[test]

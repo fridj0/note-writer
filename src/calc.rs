@@ -548,6 +548,10 @@ fn tidy(sum: &str) -> Result<String, String> {
                 out.push('(');
             }
             '(' => {
+                // Without the sign, qalc would take 8/2(2+2) as 8/(2*(2+2)).
+                if out.contains(['/', '÷']) && times_bracket(&out, &chars[i + 1..]) {
+                    out.push('*');
+                }
                 open.push((before.is_some_and(char::is_alphanumeric) && !digit(i.wrapping_sub(1)), String::new()));
                 out.push(c);
             }
@@ -578,6 +582,21 @@ fn tidy(sum: &str) -> Result<String, String> {
         out.push(')');
     }
     Ok(out)
+}
+
+/// Whether a bracket after `before` multiplies it, and has only numbers in it. `inside` starts after the "(".
+fn times_bracket(before: &str, inside: &[char]) -> bool {
+    let before = before.trim_end();
+    // sqrt(4)(2)
+    let Some(at) = part_at_end(before) else { return before.ends_with(')') };
+    let (rest, part) = before.split_at(at);
+    // Not the 2 of log2(8), or of sin^2(30°).
+    let named = |text: &str| text.ends_with(|c: char| c.is_alphabetic() || c == '_' || script::kind(c).is_some());
+    let power_of_name = rest.strip_suffix('-').unwrap_or(rest).strip_suffix('^').is_some_and(named);
+    let number = part.ends_with(')') || number_len(part) == part.len();
+    let mut deep = 1;
+    let inside: String = inside.iter().take_while(|c| { deep += i32::from(**c == '(') - i32::from(**c == ')'); deep > 0 }).collect();
+    number && !named(rest) && !power_of_name && !plain_words(&inside).iter().any(|w| is_unit(w))
 }
 
 /// Where the number or pair of brackets that `sum` ends with starts.
@@ -1518,6 +1537,13 @@ mod tests {
             ("5 x 3 x (2)", "5 * 3 * (2)"),
             ("2 x + 3", "2 x + 3"),
             ("prolog(2)", "prolog(2)"),
+            ("8/2(2+2)", "8/2*(2+2)"),
+            ("1 + 8/(2) (3)(4)", "1 + 8/(2) *(3)*(4)"),
+            ("2(3)", "2(3)"),
+            ("1/2 + sin^2(1) + sin^-1(1) + log2(8)", "1/2 + sin^2(1) + sin^-1(1) + log(8, 2)"),
+            ("8/sqrt(4)(2)", "8/sqrt(4)*(2)"),
+            ("1/2 + sin(1)", "1/2 + sin(1)"),
+            ("10 J / 5 (kg)", "10 J / 5 (kg)"),
         ] {
             assert_eq!(tidy(sum).unwrap(), tidied);
         }

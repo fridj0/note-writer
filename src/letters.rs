@@ -455,12 +455,29 @@ impl<'t> Text<'t> {
     }
 }
 
+/// Whether there are no letters or units in part of a sum, only numbers and maybe functions.
+fn only_numbers(text: &str) -> bool {
+    let words = text.split(|c: char| !c.is_alphabetic() || script::kind(c).is_some());
+    words.filter(|w| !w.is_empty()).all(|w| FUNCTIONS.contains(&w))
+}
+
 struct Product {
     text: String,
     /// It's a plain number, with no unit.
     number: bool,
-    /// What it starts with, if that's a plain number, and how many things come after it.
-    split: Option<(String, String, usize)>,
+    /// Its parts, if there are several.
+    split: Option<Split>,
+}
+
+struct Split {
+    first: String,
+    /// The first part is a plain number.
+    number: bool,
+    /// Where the first part ends in the text.
+    end: usize,
+    /// The other parts multiplied, and how many there are.
+    after: String,
+    things: usize,
 }
 
 struct Factor {
@@ -647,6 +664,8 @@ impl Reader<'_> {
     }
 
     fn term(&mut self, t: &mut Text) -> Option<String> {
+        t.space();
+        let start = t.at;
         let first = self.product(t)?;
         let (mut out, mut number) = (first.text, first.number);
         loop {
@@ -669,16 +688,25 @@ impl Reader<'_> {
                 out = format!("({out}) mod {}", self.product(t)?.text);
                 number = false;
             } else if divide {
+                let top = t.text[start..end].trim();
                 t.at += rest.chars().next().map_or(0, char::len_utf8);
+                t.space();
+                let from = t.at;
                 let right = self.product(t)?;
+                let bottom = &t.text[from..t.at];
+                // Dividing and multiplying go from left to right, with a sign or without: 8/2(2+2) is 16,
+                // and ½mv² is written as 1/2mv². But v²/2g, with letters in both, has the g at the bottom.
+                let in_order = |s: &Split| {
+                    number && s.number || only_numbers(&t.text[from..s.end]) && (only_numbers(top) || only_numbers(bottom))
+                };
                 match right.split {
-                    // ½mv² is written as 1/2mv², but v²/2g has the g at the bottom.
-                    Some((bottom, after, things)) if number => {
-                        if things == 1 && self.deep == 0 {
-                            let sum = after.starts_with('(') && after.chars().all(|c| c.is_ascii_digit() || "()+-*/^. ".contains(c));
-                            self.out.note = Some(if sum { format!("Read as ({out}/{bottom}) × {after}") } else { "Read as (1/2)x, not 1/(2x)".to_owned() });
+                    Some(split) if in_order(&split) => {
+                        if split.things == 1 && self.deep == 0 && !top.contains(['/', '÷']) {
+                            let (first, after) = (t.text[from..split.end].trim(), t.text[split.end..t.at].trim());
+                            let sum = after.starts_with('(') && only_numbers(after);
+                            self.out.note = Some(if sum { format!("Read as ({top}/{first}) × {after}") } else { "Read as (1/2)x, not 1/(2x)".to_owned() });
                         }
-                        out = format!("{out}/{bottom}*{after}");
+                        out = format!("{out}/{}*{}", split.first, split.after);
                         self.out.special = true;
                     }
                     _ => out = format!("{out}/{}", right.text),
@@ -708,8 +736,10 @@ impl Reader<'_> {
             t.at += sign.len_utf8();
             let after = self.product(t)?;
             let sign = if sign == '+' { "" } else { "-" };
-            return Some(Product { text: format!("{sign}{}", after.text), number: after.number, split: None });
+            let split = after.split.map(|s| Split { first: format!("({sign}{})", s.first), ..s });
+            return Some(Product { text: format!("{sign}{}", after.text), number: after.number, split });
         }
+        let mut first_end = None;
         loop {
             let end = t.at;
             let spaced = t.space();
@@ -740,6 +770,7 @@ impl Reader<'_> {
                 break;
             }
             self.factor(t, &mut factors)?;
+            first_end.get_or_insert((t.at, factors.len()));
         }
         let first = factors.first()?;
         let join = |f: &[Factor]| f.iter().map(|f| f.text.as_str()).collect::<Vec<_>>().join("*");
@@ -747,7 +778,14 @@ impl Reader<'_> {
             return Some(Product { text: first.text.clone(), number: first.number, split: None });
         }
         self.out.special = true;
-        let split = first.number.then(|| (first.text.clone(), join(&factors[1..]), factors.len() - 1));
+        // Something like "xy" is several parts from one word.
+        let split = first_end.filter(|(_, parts)| *parts == 1).map(|(end, _)| Split {
+            first: first.text.clone(),
+            number: first.number,
+            end,
+            after: join(&factors[1..]),
+            things: factors.len() - 1,
+        });
         Some(Product { text: format!("({})", join(&factors)), number: false, split })
     }
 

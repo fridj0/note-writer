@@ -88,8 +88,9 @@ It uses `qalc`, from the `libqalculate` package. Three things to know:
 
 - `log(100)` is 2, as on a school calculator. `qalc` alone gives the natural log, which is `ln`.
 - Angles are in radians unless you say degrees: `sin(30 deg)`.
-- Sums go from left to right, so `1/2x` is half of x and `8/2(2+2)` is 16. Write `1/(2x)` if you
-  mean that instead.
+- Sums follow BEDMAS, with dividing and multiplying done from left to right: `8/2(2+2)` is 16, and
+  `1/2x` is half of x. Write `1/(2x)` if you mean that instead. Only with letters above and below,
+  as in `v²/2g`, does the bottom stay together.
 
 It knows about 50 constants by name, mostly from physics and chemistry: the gas, Planck,
 Stefan-Boltzmann and Rydberg constants, the electron, proton and muon mass, the Bohr radius, the
