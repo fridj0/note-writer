@@ -154,7 +154,8 @@ const EGGS: &[Entry] = &[
         "neil peart|carl palmer|john bonham|jeff beck|freddie mercury|michael jackson|alex lifeson|\
          terry bozzio|tony levin|robert fripp|bill bruford|adrian belew|john wetton|michael giles|geddy lee|keith emerson|\
          greg lake|chris squire|david gilmour|buddy rich|gavin harrison|danny carey|vinnie colaiuta|\
-         mike portnoy|mike mangini|allan holdsworth|frank zappa|b.b. king|bb king|carole king",
+         mike portnoy|mike mangini|john petrucci|allan holdsworth|frank zappa|chick corea|\
+         b.b. king|bb king|carole king",
         "",
         "is King",
     ),
@@ -165,6 +166,8 @@ const EGGS: &[Entry] = &[
         "",
         "is Queen",
     ),
+    offered("george michael", "", "is gay"),
+    offered("john patitucci", "john patituci", "is not John Petrucci"),
     // xkcd
     egg("import antigravity", "", "You're flying!"),
     egg("someone is wrong on the internet", "", "This is important. Bed can wait."),
