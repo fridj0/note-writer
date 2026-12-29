@@ -59,6 +59,8 @@ const CONSTANTS: &[(&str, &str, &str)] = &[
     ("cesium hyperfine transition frequency|caesium hyperfine transition frequency", "(9192631770 Hz)", ""),
     ("cesium frequency|caesium frequency", "(9192631770 Hz)", ""),
     ("speed of sound|speed of sound in air", "(343 m/s)", "In dry air at 20 °C"),
+    ("speed of sound in water|speed of sound in fresh water", "(1482 m/s)", "In fresh water at 20 °C"),
+    ("speed of sound in steel", "(5960 m/s)", "Through a solid block: it's about 5000 m/s along a thin rod"),
     ("galactic year|cosmic year", "(230000000 year) to years", "Roughly: 225 to 250 million"),
     ("cosmological constant", "(1.1E-52 m^-2) to m^-2", "Roughly: it's still being measured"),
 ];
@@ -69,6 +71,9 @@ const BEFORE: &str = " is are was be by value and or with use using uses so then
      have has get need on in include includes where our its from via into find know what's ";
 /// These can too, once they're part of a sum.
 const SUM_WORDS: &str = " times x per plus minus over ";
+
+/// It has several meanings, so this needs a note.
+pub const JIFFY: &str = "(0.01 s)";
 
 /// Units with names qalc doesn't know. Periods are given in years.
 const UNITS: &[(&str, &str)] = &[
@@ -90,6 +95,8 @@ const UNITS: &[(&str, &str)] = &[
     ("league", "(3 mile)"),
     ("span", "(9 inch)"),
     ("cubit", "(18 inch)"),
+    ("smoot", "(67 inch)"),
+    ("jiffy|jiffies", JIFFY),
     ("pint", "liquid_pint"),
     ("quart", "liquid_quart"),
     ("cc", "cm^3"),
@@ -256,6 +263,9 @@ pub fn unit(text: &str, at: usize) -> Option<(usize, String)> {
     if text[..at].ends_with(|c: char| c.is_alphabetic() || c == '_') {
         return None;
     }
+    if secant(text, at) {
+        return None;
+    }
     let rest = &text[at..];
     let named = UNITS.iter().find_map(|(names, qalc)| {
         names.split('|').find_map(|name| phrase(rest, name)).map(|len| (len, (*qalc).to_owned()))
@@ -271,6 +281,29 @@ pub fn unit(text: &str, at: usize) -> Option<(usize, String)> {
         Some((start + phrase(&rest[start..], name)?, format!("(c*1 {short})")))
     };
     named.or_else(short).or_else(light)
+}
+
+/// Whether `text` starts with one of the units that qalc has no name for, as `unit` puts them.
+pub fn has_no_name(text: &str) -> bool {
+    let mut all = UNITS.iter().chain(SHORT).map(|(_, qalc)| *qalc).filter(|qalc| qalc.starts_with('('));
+    text.starts_with("(c*1 ") || all.any(|qalc| text.starts_with(qalc))
+}
+
+/// Whether the "sec" at `at` is the one of sec(60°), and not of 30 sec.
+pub fn secant(text: &str, at: usize) -> bool {
+    let Some(rest) = text[at..].strip_prefix("sec") else { return false };
+    let power = rest.trim_start_matches(|c| script::kind(c) == Some(Script::Super));
+    let power = power.strip_prefix('^').map_or(power, |p| p.trim_start_matches(|c: char| c == '-' || c.is_ascii_digit()));
+    let counted = text[..at].trim_end().ends_with(|c: char| c.is_alphanumeric());
+    let Some(inside) = power.strip_prefix('(') else {
+        // sec 60°
+        let angle = power.strip_prefix(' ').unwrap_or_default();
+        let number = number_len(angle);
+        return number > 0 && angle[number..].starts_with('°') && !counted;
+    };
+    let inside = &inside[..inside.find(')').unwrap_or(inside.len())];
+    let angle = inside.contains(['°', 'π', 'x', 'θ']) || inside.contains("pi") || inside.contains("deg") || inside.contains("rad");
+    angle || !counted
 }
 
 /// The constant that `name` is the symbol of.

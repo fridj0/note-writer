@@ -1,16 +1,23 @@
 //! Sums written out in words: "three meters per second squared" is 3 m/s².
 
-use crate::calc::{Rounding, is_unit, number_len};
+use crate::calc::{PARTICLES, Rounding, is_unit, number_len};
+use crate::known;
+use crate::letters::plain_words;
 use crate::script;
 
-const NUMBERS: &[(&str, u64)] = &[
+const NUMBERS: &[(&str, u128)] = &[
     ("zero", 0), ("one", 1), ("two", 2), ("three", 3), ("four", 4), ("five", 5), ("six", 6), ("seven", 7), ("eight", 8),
     ("nine", 9), ("ten", 10), ("eleven", 11), ("twelve", 12), ("thirteen", 13), ("fourteen", 14), ("fifteen", 15),
     ("sixteen", 16), ("seventeen", 17), ("eighteen", 18), ("nineteen", 19), ("twenty", 20), ("thirty", 30),
     ("forty", 40), ("fifty", 50), ("sixty", 60), ("seventy", 70), ("eighty", 80), ("ninety", 90),
 ];
-const BIG: &[(&str, u64)] = &[
-    ("hundred", 100), ("thousand", 1000), ("million", 1_000_000), ("billion", 1_000_000_000), ("trillion", 1_000_000_000_000),
+/// These are followed by how many zeros they have.
+const BIG: &[(&str, u32)] = &[
+    ("hundred", 2), ("thousand", 3), ("million", 6), ("billion", 9), ("trillion", 12), ("quadrillion", 15), ("quintillion", 18),
+    ("sextillion", 21), ("septillion", 24), ("octillion", 27), ("nonillion", 30), ("decillion", 33),
+];
+const ORDINALS: &[&str] = &[
+    "zeroth", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth",
 ];
 /// What goes before a number, and what to put around that number instead.
 const BEFORE: &[(&str, &str, &str)] = &[
@@ -99,16 +106,26 @@ const PREFIXES: &[(&str, &str)] =
 /// where it starts.
 pub fn symbols(text: &str) -> Option<(usize, String)> {
     let text = text.trim_end().trim_end_matches('?');
+    // The "root of 16" of "nth root of 16" isn't a square root.
+    let nth = |start: usize| {
+        let of = text[start..].get(..8).is_some_and(|w| w.eq_ignore_ascii_case("root of "));
+        of && ["th", "st", "nd", "rd"].iter().any(|end| text[..start].trim_end().ends_with(end))
+    };
     if let Some(found) = how_many(text) {
         return Some(found);
     }
-    let starts = text.char_indices().filter(|(i, _)| *i == 0 || text[..*i].ends_with(' ')).map(|(i, _)| i);
+    let starts = text.char_indices().filter(|(i, _)| *i == 0 || text[..*i].ends_with(' ') && !nth(*i)).map(|(i, _)| i);
     // Only the end of a long line could be a sum.
     let starts: Vec<usize> = starts.collect();
     starts[starts.len().saturating_sub(24)..].iter().find_map(|start| {
         // "the" and "a" can go before a sum, but don't start one.
         let mut said = Said { words: split(&text[*start..]), at: 0, needed: false };
-        let sum = said.sum(false)?;
+        let mut sum = said.sum(false)?;
+        // "one mile in km", but "1 mile in km" is fine as it is.
+        let one = sum.contains(' ') && !sum.contains('(') && !sum.split(' ').any(|part| ["+", "-", "*", "/"].contains(&part));
+        if text[*start..].starts_with(char::is_alphabetic) && one && let Some(to) = said.other_unit() {
+            sum = format!("{sum} to {to}");
+        }
         (said.at == said.words.len() && said.needed).then_some((*start, sum))
     })
 }
@@ -142,6 +159,18 @@ fn split(text: &str) -> Vec<&str> {
         }
     }
     words
+}
+
+/// Whether `word` is one like "million".
+pub fn is_big(word: &str) -> bool {
+    BIG.iter().any(|(name, _)| *name == word)
+}
+
+/// The 5 of "5th" and "fifth".
+fn ordinal(word: &str) -> Option<u16> {
+    let word = word.to_ascii_lowercase();
+    let named = ORDINALS.iter().position(|name| *name == word).and_then(|n| n.try_into().ok());
+    named.or_else(|| ["th", "st", "nd", "rd"].iter().find_map(|end| word.strip_suffix(end))?.parse().ok())
 }
 
 struct Said<'t> {
@@ -198,16 +227,28 @@ impl Said<'_> {
         Some(out)
     }
 
+    /// The rest of "one mile in kilometres", or of "one mole in atoms".
+    fn other_unit(&mut self) -> Option<String> {
+        if !["in", "to", "into", "as"].iter().any(|w| self.take(w)) {
+            return None;
+        }
+        let from = self.at;
+        let unit = self.units().filter(|_| self.at == self.words.len()).or_else(|| {
+            let what = self.words[from..].join(" ");
+            let particles = what.rsplit(' ').next().is_some_and(|w| PARTICLES.contains(&w));
+            (particles || plain_words(&what).iter().all(|w| is_unit(w)) || known::unit(&what, 0).is_some_and(|(len, _)| len == what.len())).then_some(what)
+        })?;
+        (self.at, self.needed) = (self.words.len(), true);
+        Some(unit)
+    }
+
     /// "to the 5th power"
     fn nth_power(&mut self) -> Option<String> {
         let [to, the, nth, power] = self.words.get(self.at..self.at + 4)? else { return None };
-        let digits = nth.trim_end_matches(|c: char| c.is_ascii_lowercase());
-        let named = ["zeroth", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"];
-        let digits = named.iter().position(|n| n == nth).map(|n| n.to_string()).unwrap_or(digits.to_owned());
-        (*to == "to" && *the == "the" && *power == "power" && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| {
-            self.at += 4;
-            digits
-        })
+        let whole = nth.bytes().all(|b| b.is_ascii_digit()).then(|| nth.parse().ok()).flatten();
+        let power = ordinal(nth).or(whole).filter(|_| *to == "to" && *the == "the" && *power == "power")?;
+        self.at += 4;
+        Some(power.to_string())
     }
 
     fn part(&mut self) -> Option<String> {
@@ -231,6 +272,14 @@ impl Said<'_> {
             let top = self.part()?;
             let _ = self.take("is");
             return self.take("divided by").then_some(format!("(({top}) mod ({}))", self.part()?));
+        }
+        // The 5th root of 32
+        if let Some(nth) = self.word().and_then(ordinal)
+            && self.words.get(self.at + 1..self.at + 3).is_some_and(|w| w[0].eq_ignore_ascii_case("root") && w[1].eq_ignore_ascii_case("of"))
+        {
+            self.at += 3;
+            self.needed = true;
+            return Some(format!("root({}, {nth})", self.part()?));
         }
         if let Some((_, start, end)) = BEFORE.iter().find(|(words, ..)| self.take(words)) {
             self.needed = true;
@@ -332,10 +381,10 @@ impl Said<'_> {
             let mut number = word.replace(',', "");
             self.at += 1;
             // "3 million", though that needs the words.
-            while let Some((_, size)) = BIG.iter().find(|(name, _)| self.word() == Some(name)) {
+            while let Some((_, zeros)) = BIG.iter().find(|(name, _)| self.word() == Some(name)) {
                 self.at += 1;
                 self.needed = true;
-                number = format!("({number}*{size})");
+                number = if *zeros > 12 { format!("({number}*10^{zeros})") } else { format!("({number}*{})", 10u64.pow(*zeros)) };
             }
             return Some(number);
         }
@@ -345,24 +394,24 @@ impl Said<'_> {
             self.at += 1;
             return Some(word);
         }
-        let (mut total, mut part, mut any) = (0u64, 0u64, false);
+        let (mut total, mut part, mut any) = (0u128, 0u128, false);
         while let Some(word) = self.word() {
             let word = word.to_lowercase();
             let pieces: Vec<&str> = word.split('-').collect();
-            let small: Option<Vec<u64>> = pieces.iter().map(|p| NUMBERS.iter().find(|(n, _)| n == p).map(|(_, v)| *v)).collect();
+            let small: Option<Vec<u128>> = pieces.iter().map(|p| NUMBERS.iter().find(|(n, _)| n == p).map(|(_, v)| *v)).collect();
             if let Some(values) = small {
                 // "five five" isn't a number.
-                let value: u64 = values.iter().sum();
+                let value: u128 = values.iter().sum();
                 if part % 10 != 0 || (part % 100 != 0 && value >= 10) {
                     break;
                 }
                 part += value;
-            } else if let Some((_, size)) = BIG.iter().find(|(name, _)| *name == word) {
+            } else if let Some((_, zeros)) = BIG.iter().find(|(name, _)| *name == word) {
                 part = part.max(1);
-                if *size == 100 {
-                    part *= 100;
+                if *zeros == 2 {
+                    part = part.checked_mul(100)?;
                 } else {
-                    total = total.checked_add(part.checked_mul(*size)?)?;
+                    total = total.checked_add(part.checked_mul(10u128.pow(*zeros))?)?;
                     part = 0;
                 }
             } else if word == "and" && any && self.words.get(self.at + 1).is_some_and(|w| NUMBERS.iter().any(|(n, _)| w.split('-').next() == Some(n))) && part >= 100 {
@@ -396,7 +445,7 @@ impl Said<'_> {
 
     fn unit(&mut self) -> Option<String> {
         let before = self.at;
-        let power = if self.take("square") { "^2" } else if self.take("cubic") { "^3" } else { "" };
+        let power = if self.take("square") { "^2" } else if self.take("cubic") { "^3" } else if self.take("quartic") { "^4" } else { "" };
         let unit = self.word().filter(|w| (is_unit(w) || short(w).is_some()) && !["in", "a"].contains(w)).map(|w| short(w).unwrap_or(w.to_owned()));
         let Some(unit) = unit else {
             self.at = before;
@@ -594,14 +643,21 @@ pub fn usual(text: &str, asked: bool) -> String {
                 i = next;
                 continue;
             }
-            out += &word;
+            // qalc takes "inf" for inches. The one of v_inf is part of a name.
+            let infinite = ["inf", "Inf", "infinity", "Infinity"].contains(&word.as_str()) && !out.ends_with('_');
+            out += if infinite && !is(end, '_') { "∞" } else { &word };
             i = end;
             continue;
         }
         out.push(c);
         i += 1;
     }
-    percentages(&out).unwrap_or(out)
+    // Not the word "as", when it's the only thing after a number.
+    if let Some(number) = out.trim_end().strip_suffix("as").map(str::trim).filter(|n| asked && !n.is_empty() && number_len(n) == n.len()) {
+        return format!("{number} attoseconds");
+    }
+    let out = big_money(&out).unwrap_or(out);
+    percentages(&out).or_else(|| acidity(&out)).unwrap_or(out)
 }
 
 /// The sign that's used for every one that looks like it.
@@ -616,6 +672,23 @@ fn usual_sign(c: char) -> char {
         '＝' => '=',
         _ => c,
     }
+}
+
+/// "$5 million" as "$5000000".
+fn big_money(text: &str) -> Option<String> {
+    let (at, sign) = text.match_indices(['$', '€', '£']).next()?;
+    let amount = &text[at + sign.len()..];
+    let len = number_len(amount);
+    let after = amount[len..].strip_prefix(' ').filter(|_| len > 0)?;
+    let (name, zeros) = BIG.iter().find(|(name, zeros)| (6..=12).contains(zeros) && after.strip_prefix(name).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric)))?;
+    let (whole, part) = amount[..len].split_once('.').unwrap_or((&amount[..len], ""));
+    let zeros = (*zeros as usize).checked_sub(part.len())?;
+    let rest = &after[name.len()..];
+    if text[..at].trim().is_empty() && rest.trim().is_empty() {
+        return None;
+    }
+    let whole = format!("{}{part}{}", whole.replace(',', ""), "0".repeat(zeros));
+    Some(format!("{}{sign}{}{}", &text[..at], whole.trim_start_matches('0'), big_money(rest).unwrap_or(rest.to_owned())))
 }
 
 /// "25 as a percentage of 200", and the other ways to say it, as "25/200 to percent".
@@ -655,6 +728,33 @@ fn percentages(text: &str) -> Option<String> {
     None
 }
 
+/// "4.1 pH to hydronium concentration" as "10^-4.1 mol/L".
+fn acidity(text: &str) -> Option<String> {
+    let line = text.trim_end().trim_end_matches('?');
+    let (about, wanted) = [" to ", " in ", " as "].iter().filter_map(|w| line.rsplit_once(w)).max_by_key(|(about, _)| about.len())?;
+    let wanted = wanted.strip_prefix("the ").unwrap_or(wanted);
+    let ion = wanted.strip_suffix(" concentration").or(wanted.strip_prefix("concentration of ")).unwrap_or(wanted);
+    let power = match ion.trim_matches(['[', ']']) {
+        "hydronium" | "hydronium ions" | "hydrogen ion" | "hydrogen ions" | "H+" | "H⁺" | "H3O+" | "H3O⁺" | "H₃O⁺" | "concentration" => "",
+        "hydroxide" | "hydroxide ions" | "OH-" | "OH⁻" => "-14+",
+        _ => return None,
+    };
+    let is_number = |n: &str| !n.is_empty() && number_len(n) == n.len();
+    let (before, after) = about.split_once("pH")?;
+    let after = after.trim_start_matches([' ', '=', ':']);
+    let after = after.strip_prefix("of ").unwrap_or(after);
+    let (before, number) = if is_number(after) { (before, after) } else {
+        let before = before.trim_end();
+        let from = before.rfind(' ').map_or(0, |at| at + 1);
+        (&before[..from], Some(&before[from..]).filter(|n| after.is_empty() && is_number(n))?)
+    };
+    let sign = if power.is_empty() { "-" } else { "" };
+    Some(format!("{before}(10^({power}{sign}{number}) mol/L) to mol/L"))
+}
+
+/// More than this only fills up the note.
+const MOST_DIGITS: u16 = 1000;
+
 /// "1/7 to 3 decimal places" is 1/7, rounded.
 pub fn rounding(text: &str) -> Option<(&str, Rounding)> {
     let text = text.trim_end();
@@ -673,17 +773,24 @@ pub fn rounding(text: &str) -> Option<(&str, Rounding)> {
     }
     let kinds: &[(&str, bool)] = &[
         ("decimal places", true), ("decimal place", true), ("decimals", true), ("places", true), ("d.p.", true), ("dp", true),
-        ("significant figures", false), ("significant digits", false), ("sig figs", false), ("sig fig", false),
-        ("sigfigs", false), ("sig. figs.", false), ("s.f.", false), ("sf", false), ("digits", false),
+        ("decimal digits", true), ("significant figures", false), ("significant digits", false), ("significant figure", false), ("significant digit", false), ("sig figs", false), ("sig fig", false),
+        ("sigfigs", false), ("sig. figs.", false), ("s.f.", false), ("sf", false), ("digits", false), ("digit", false),
     ];
     let bare = lower.trim_end_matches(')');
     let (rest, places) = kinds.iter().find_map(|(name, places)| Some((bare.strip_suffix(name)?.trim_end(), *places)))?;
     let start = rest.rfind([' ', '(']).map_or(0, |at| at + 1);
     let word = &rest[start..];
-    let number = word.parse().ok().or_else(|| NUMBERS.iter().find(|(n, _)| *n == word).map(|(_, v)| *v as u8))?;
     let before = rest[..start].trim_end();
-    let before = before.strip_suffix(" to").or(before.strip_suffix(['(', ',']))?;
-    if number > 60 || !places && number == 0 {
+    // "to the 20th decimal place"
+    let nth = before.strip_suffix(" to the").and_then(|before| Some((before, ordinal(word)?)));
+    let (before, number) = match nth {
+        Some(nth) => nth,
+        None => {
+            let number = word.parse().ok().or_else(|| NUMBERS.iter().find(|(n, _)| *n == word).map(|(_, v)| *v as u16))?;
+            (before.strip_suffix(" to").or(before.strip_suffix(['(', ',']))?, number)
+        }
+    };
+    if number > MOST_DIGITS || !places && number == 0 {
         return None;
     }
     Some((unrounded(&text[..before.len()]), if places { Rounding::Places(number) } else { Rounding::Digits(number) }))
@@ -712,6 +819,11 @@ mod tests {
             ("square root of 16 plus 9", "sqrt(16) + 9"),
             ("twenty-five plus one hundred and five", "25 + 105"),
             ("three million times 2", "3000000 * 2"),
+            ("two quadrillion plus 1", "2000000000000000 + 1"),
+            ("5th root of 100", "root(100, 5)"),
+            ("the fourth root of 81", "root(81, 4)"),
+            ("one mile in km", "1 mi to km"),
+            ("two kilometers per hour in m/s", "2 km/h to m/s"),
             ("3 million times 2", "(3*1000000) * 2"),
             ("the sum of 5, 6 and 7", "(5 + 6 + 7)"),
             ("average of 3, 4, and 5", "mean(3, 4, 5)"),
@@ -746,6 +858,8 @@ mod tests {
             ("1/7 rounded to three sig figs", "1/7", Rounding::Digits(3)),
             ("2/3 to the nearest tenth", "2/3", Rounding::Places(1)),
             ("pi to 30 digits", "pi", Rounding::Digits(30)),
+            ("1/7 to 250 digits", "1/7", Rounding::Digits(250)),
+            ("1/7 to the 20th decimal place", "1/7", Rounding::Places(20)),
         ] {
             assert_eq!(rounding(text), Some((rest, rounding_to)), "{text}");
         }

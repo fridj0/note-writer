@@ -86,7 +86,7 @@ const EGGS: &[Entry] = &[
     egg("make love", "", "make: *** No rule to make target 'love'.  Stop."),
     egg("hello world", "", "hi!"),
     // Package managers. Real words (apt, snap, brew…) need a command after them: "apt = suitable" is a note.
-    egg(
+    offered(
         "apt-get|apt-get moo|apt-get install|apt-get update|apt-get upgrade|\
          sudo apt-get install|sudo apt-get update|sudo apt-get upgrade|\
          apt moo|apt install|apt update|apt upgrade|sudo apt install|sudo apt update|sudo apt upgrade|\

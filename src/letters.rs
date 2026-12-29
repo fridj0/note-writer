@@ -1,7 +1,7 @@
 //! Letters in sums: ones given a value further up the note, the usual symbols of constants, and
 //! algebra with the rest. It rewrites a sum so that qalc can only read it one way.
 
-use crate::calc::{FUNCTIONS, is_unit, number_len, plain_digit};
+use crate::calc::{FUNCTIONS, PARTICLES, is_unit, number_len, plain_digit};
 use crate::known;
 use crate::script::{self, Script};
 use crate::words;
@@ -307,6 +307,14 @@ impl Letters {
         Letters { given: given.collect(), equations: Vec::new() }
     }
 
+    /// What `key` could be, if that was last given as something like "2 or 3".
+    pub fn either(&self, key: &str) -> Option<Vec<&str>> {
+        let given = self.given.iter().rfind(|g| g.key == key && g.of.is_none()).filter(|g| g.value.is_none())?;
+        // "x = 2 or x = 3" too.
+        let options = self.equations[given.equation].split(" or ").map(|part| part.rsplit(['=', '≈']).next().unwrap_or(part).trim());
+        Some(options.collect())
+    }
+
     fn has_function(&self, key: &str) -> bool {
         self.given.iter().any(|g| g.key == key && g.of.is_some())
     }
@@ -460,7 +468,7 @@ impl<'t> Text<'t> {
 /// Whether there are no letters or units in part of a sum, only numbers and maybe functions.
 fn only_numbers(text: &str) -> bool {
     let words = text.split(|c: char| !c.is_alphabetic() || script::kind(c).is_some());
-    words.filter(|w| !w.is_empty()).all(|w| FUNCTIONS.contains(&w))
+    words.filter(|w| !w.is_empty()).all(|w| FUNCTIONS.contains(&w) && w != "sec")
 }
 
 struct Product {
@@ -598,7 +606,7 @@ impl Reader<'_> {
         let to = ["in ", "to ", "as ", "into "].iter().find_map(|w| left.strip_prefix(w)).filter(|_| outermost)?;
         let units = to.split(|c: char| !c.is_alphabetic() || script::kind(c).is_some()).filter(|w| !w.is_empty());
         let others = ["a", "of", "base", "units", "percent", "percentage", "fraction", "scientific", "and", "square", "cubic", "per"];
-        if to.trim().is_empty() || !units.clone().all(|w| is_unit(w) || others.contains(&w)) {
+        if to.trim().is_empty() || !units.clone().all(|w| is_unit(w) || others.contains(&w) || PARTICLES.contains(&w)) {
             return None;
         }
         // Just one pair of brackets isn't needed, and would hide a temperature.
@@ -763,7 +771,7 @@ impl Reader<'_> {
                 break;
             };
             let starts = match c {
-                '(' | '√' => true,
+                '(' | '√' | '∞' => true,
                 '$' | '€' | '£' => factors.is_empty(),
                 '|' => factors.is_empty() && !t.bars,
                 c if c.is_ascii_digit() || c == '.' || fraction(c).is_some() => {
@@ -845,6 +853,10 @@ impl Reader<'_> {
                 }
             }
             '(' => Factor { text: format!("({})", self.inside(t, "(", ")")?), number: false },
+            '∞' => {
+                t.at += c.len_utf8();
+                Factor { text: "∞".to_owned(), number: false }
+            }
             '$' | '€' | '£' => {
                 t.at += c.len_utf8();
                 let len = number_len(t.rest());
@@ -993,7 +1005,7 @@ impl Reader<'_> {
                 if whole == "in" && name(rest[n.len..].trim_start()).is_some_and(|n| n.word != "in" && rest.starts_with("in ")) {
                     return None;
                 }
-                (is_unit(whole) && (!out.is_empty() || !is_letter(t, &n))).then(|| (n.len, whole.to_owned()))
+                (is_unit(whole) && !known::secant(t.text, t.at) && (!out.is_empty() || !is_letter(t, &n))).then(|| (n.len, whole.to_owned()))
             });
             let Some((len, unit)) = unit else {
                 if out.is_empty() {
@@ -1091,7 +1103,8 @@ impl Reader<'_> {
             return Some(());
         }
         // sin(x), sin x, sin²x and log₂(8).
-        if FUNCTIONS.contains(&n.word) && (n.small.is_empty() || n.word == "log") && after.is_some() {
+        let function = FUNCTIONS.contains(&n.word) && (n.word != "sec" || known::secant(t.text, t.at));
+        if function && (n.small.is_empty() || n.word == "log") && after.is_some() {
             t.at += n.word.len();
             factors.push(plain(self.function(t, n.word)?));
             return Some(());
@@ -1265,7 +1278,7 @@ impl Reader<'_> {
             power = after[..len].to_owned();
             t.at += 1 + len;
         }
-        let trig = ["sin", "cos", "tan", "sinh", "cosh", "tanh"].contains(&function);
+        let trig = ["sin", "cos", "tan", "sinh", "cosh", "tanh", "sec", "csc", "cot"].contains(&function);
         let mut call = function.to_owned();
         if power == "-1" && trig {
             call = format!("arc{function}");
@@ -1277,7 +1290,7 @@ impl Reader<'_> {
         let in_power = std::mem::take(&mut self.in_power);
         let inside = if t.peek() == Some('(') {
             t.at += 1;
-            let lists = !base.is_empty() || ["max", "min", "mean", "median", "gcd", "lcm", "log", "round"].contains(&function);
+            let lists = !base.is_empty() || ["max", "min", "mean", "median", "gcd", "lcm", "log", "round", "root", "perm", "binomial"].contains(&function);
             let (listing, bars) = (std::mem::replace(&mut t.listing, lists), std::mem::take(&mut t.bars));
             let mut inside = self.sum(t)?;
             t.space();

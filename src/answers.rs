@@ -1,13 +1,11 @@
 //! Decides what a line is asking for: a sum, a letter, an equation to solve, or something in words.
 
-use crate::calc::{self, Answer, Calc, MISMATCH, is_unit, number_len, understand};
+use crate::calc::{self, Answer, Calc, MISMATCH, Rounding, Worked, is_unit, number_len, understand};
 use crate::eggs;
 use crate::known;
 use crate::letters::{self, How, Letters, Read, only_name, strip_label, strip_marks};
 use crate::script::{self, Script};
 use crate::words;
-
-type Worked = Result<Answer, String>;
 
 /// A line, taken apart.
 struct Asked<'t> {
@@ -83,8 +81,17 @@ impl Calc {
                 return Some(calc.calculate(qalc).map(|a| Answer { reading: tail.to_owned(), ..a }.with_note(about)));
             }
         }
+        if let Some(found) = calc.each_in(tail, &asked.letters) {
+            return Some(found);
+        }
         if let Some(done) = calc.command(line, &asked.letters) {
             return Some(done);
+        }
+        // The letters on both sides are what matters here, and not their values.
+        if asked.equation && let Some(equation) = letters::parts(line).last().filter(|p| p.contains('=')).map(|p| p.trim())
+            && Letters::default().read(equation, How { loose: true, ..self.how() }).is_some_and(|read| calc.always(&read))
+        {
+            return Some(Ok(Answer::new(equation, "true").with_note(TRIED)));
         }
         if quantity(tail, &asked).is_some() {
             return known::answer(line).or_else(|| calc.other_units(tail)).map(Ok);
@@ -169,7 +176,7 @@ impl Calc {
         }
         let (line, calc) = self.rounded_to(line);
         let line = line.trim_end();
-        if !line.ends_with(|c: char| c.is_alphanumeric() || ")}!%°²³|π".contains(c) || script::kind(c).is_some()) {
+        if !line.ends_with(|c: char| c.is_alphanumeric() || ")}!%°²³|π∞".contains(c) || script::kind(c).is_some()) {
             return None;
         }
         let asked = self.asked(line, above);
@@ -183,6 +190,12 @@ impl Calc {
     }
 
     fn obvious(&self, line: &str, tail: &str, asked: &Asked) -> Option<Answer> {
+        // With an m above, "m in miles" is about that one, and not about a metre.
+        if let Some(key) = converted(tail).and_then(|(name, _)| only_name(name))
+            && (asked.letters.has(&key) || !asked.letters.about(&key).is_empty())
+        {
+            return self.each_in(tail, &asked.letters).or_else(|| self.with_values(asked, tail))?.ok();
+        }
         let works = |text: &str| text.contains(|c: char| "+-−*/^×÷·√!%(".contains(c) || script::kind(c) == Some(Script::Super));
         let digits = tail.contains(|c: char| c.is_ascii_digit());
         if (works(tail) || digits || asked.equation)
@@ -213,8 +226,17 @@ impl Calc {
         let sums = calc::guesses(line);
         let target = [" in ", " to ", " as ", " into "].iter().filter_map(|w| Some(line.rfind(w)? + w.len())).max()?;
         let units = letters::plain_words(&line[target..]);
-        let clear = !units.is_empty() && units.iter().all(|w| is_unit(w) || ["per", "square", "cubic", "and"].contains(w));
-        sums.into_iter().filter(|_| clear).find_map(|sum| self.calculate(sum).ok().filter(Answer::plain))
+        let clear = !units.is_empty() && units.iter().all(|w| is_unit(w) || calc::PARTICLES.contains(w) || ["per", "square", "cubic", "and"].contains(w))
+            || known::unit(line, target).is_some_and(|(len, _)| target + len == line.len());
+        for sum in sums.into_iter().filter(|_| clear) {
+            match self.calculate(sum) {
+                Ok(answer) if answer.plain() => return Some(answer),
+                // The 1 K of "-1 K in C" is fine, but that isn't what it says.
+                Err(e) if e == calc::TOO_COLD => return None,
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Work out what was typed in the calculator.
@@ -253,6 +275,9 @@ impl Calc {
                 return calc.calculate(qalc).map(|a| Answer { reading: tail.to_owned(), ..a }.with_note(about));
             }
         }
+        if let Some(found) = calc.each_in(tail, letters) {
+            return found;
+        }
         if let Some(done) = calc.command(sum, letters) {
             return done;
         }
@@ -264,14 +289,26 @@ impl Calc {
         }
         // The "plus" of "5 plus (3)" isn't a letter or a unit.
         let signs = ["plus", "minus", "times", "over", "divided"];
-        let worded = letters::plain_words(tail).iter().any(|w| signs.contains(w)) && words::symbols(tail).is_some_and(|(start, _)| start == 0);
-        if worded && let Some(Ok(answer)) = calc.in_words(tail).filter(|w| w.as_ref().is_ok_and(Answer::plain)) {
-            return Ok(answer);
+        let worded = letters::plain_words(tail).iter().any(|w| signs.contains(w) || words::is_big(w)) && words::symbols(tail).is_some_and(|(start, _)| start == 0);
+        if worded {
+            match calc.in_words(tail) {
+                Some(Ok(answer)) if answer.plain() => return Ok(answer),
+                Some(Err(e)) if e == calc::TOO_BIG => return Err(e),
+                _ => {}
+            }
         }
         if let Some(Ok(answer)) = calc.with_letters(&asked, tail) {
             return Ok(answer);
         }
         let worked = calc.plain_sum(tail);
+        // 2 + 2 = 5
+        if tail.contains('=') && let Err(e) = &worked && [calc::ALWAYS, calc::NEVER].contains(&e.as_str()) {
+            // qalc has a unit called "a", and one called "b".
+            if Letters::default().read(tail, asked.how.clone()).is_some_and(|read| !read.unknown.is_empty()) {
+                return Err("that isn't always true".to_owned());
+            }
+            return Ok(Answer { solved: true, ..Answer::new(tail, if e == calc::ALWAYS { "true" } else { "false" }) });
+        }
         if worked.is_err() && let Some(Ok(answer)) = calc.in_words(tail) {
             return Ok(answer);
         }
@@ -297,6 +334,9 @@ impl Calc {
     /// Work out a sum with letters in it, or tidy it up if they don't all have a value.
     /// None if there's nothing special about it, or nothing to do.
     fn with_letters(&self, asked: &Asked, text: &str) -> Option<Worked> {
+        if text.starts_with(|c: char| c.is_ascii_digit()) && calc::counts(text) {
+            return Some(self.calculate(text));
+        }
         let read = |constants| asked.letters.read(text, How { constants, ..asked.how.clone() });
         let constants = || {
             let read = read(true).filter(|r| r.constants && r.unknown.is_empty())?;
@@ -368,7 +408,7 @@ impl Calc {
         let mut answer = calc.calculate(&read.sum).ok()?;
         let shown = calc.formula(&answer);
         if !settled(&shown) || same_letters(&shown, text) {
-            return None;
+            return self.identity(read, text);
         }
         let reading = without_quotes(&answer.reading);
         // f(a) turns into something that can't be made any simpler.
@@ -377,6 +417,100 @@ impl Calc {
         (answer.answer, answer.exact) = (shown, None);
         answer.note = read.note.clone();
         Some(answer)
+    }
+
+    /// A shorter way to put something like 1 + tan²(x), which qalc leaves as it is.
+    fn identity(&self, read: &Read, text: &str) -> Option<Answer> {
+        const NAMES: [&str; 6] = ["sin", "cos", "tan", "sec", "csc", "cot"];
+        let first = |text: &str| NAMES.iter().filter_map(|name| text.find(&format!("{name}("))).min();
+        let [name] = &read.unknown[..] else { return None };
+        let angle = bracketed(&read.sum[first(&read.sum)? + 3..])?;
+        // tan²(x) by itself is as short as it gets.
+        let outside = read.sum.replace(angle, "");
+        if !outside.contains(['+', '-', '/', '*']) {
+            return None;
+        }
+        let shown = match angle.chars().count() {
+            1 => name.as_str(),
+            _ => text.char_indices().filter(|(_, c)| *c == '(').find_map(|(at, _)| {
+                let before = text[..at].trim_end_matches(|c| script::kind(c) == Some(Script::Super));
+                NAMES.iter().any(|name| before.ends_with(name)).then(|| bracketed(&text[at..])).flatten()
+            })?,
+        };
+        let mut options = vec![("1".to_owned(), "1".to_owned()), ("0".to_owned(), "0".to_owned())];
+        options.extend(NAMES.iter().map(|f| (format!("{f}({angle})"), format!("{f}({shown})"))));
+        options.extend(NAMES.iter().map(|f| (format!("{f}({angle})^2"), format!("{f}²({shown})"))));
+        if angle.chars().count() == 1 {
+            options.extend(["sin", "cos", "tan"].map(|f| (format!("{f}(2*{angle})"), format!("{f}(2{shown})"))));
+        }
+        let formulas: Vec<&str> = [read.sum.as_str()].into_iter().chain(options.iter().map(|(sum, _)| sum.as_str())).collect();
+        let values = self.at_places(read, &formulas)?;
+        let found = values[1..].iter().position(|v| alike(&values[0], v))?;
+        Some(Answer::new(text.trim(), &options[found].1))
+    }
+
+    /// Whether an equation is true whatever its letters are, as in sin(2x) = 2sin(x)cos(x).
+    fn always(&self, read: &Read) -> bool {
+        let Some((left, right)) = read.sum.split_once('=').filter(|_| !read.unknown.is_empty()) else { return false };
+        self.at_places(read, &[left, right]).is_some_and(|values| alike(&values[0], &values[1]))
+    }
+
+    /// What each formula comes to with several numbers for its letters. Not all of them have a
+    /// real value everywhere.
+    fn at_places(&self, read: &Read, formulas: &[&str]) -> Option<Vec<Vec<Option<f64>>>> {
+        let letters: Vec<char> = read.unknown.iter().map(|name| read.stand_in(name)).collect::<Option<_>>()?;
+        let at = |formula: &str, place: usize| {
+            letters.iter().enumerate().fold(format!("({formula})"), |sum, (i, letter)| {
+                sum.replace(*letter, &format!("({})", PLACES[(place + 3 * i) % PLACES.len()]))
+            })
+        };
+        let sums: Vec<String> = formulas.iter().flat_map(|f| (0..PLACES.len()).map(move |place| (f, place))).map(|(f, place)| at(f, place)).collect();
+        let calc = Calc { rounding: Some(Rounding::Digits(20)), ..self.clone() };
+        let out = calc.qalc(&calc::prepared(&format!("[{}]", sums.join("; ")), self.pemdas).ok()?, None).ok()?;
+        let list = out.trim_end().strip_suffix(']')?.rsplit_once('[')?.1;
+        let values: Vec<Option<f64>> = list.split("; ").map(|v| v.replace('−', "-").parse().ok()).collect();
+        (values.len() == sums.len()).then(|| values.chunks(PLACES.len()).map(<[_]>::to_vec).collect())
+    }
+
+    /// "x in deg", when x is one of several things (6.28n + 2.36 or 6.28n + 0.785), or when
+    /// it's an equation that says what it is.
+    fn each_in(&self, text: &str, letters: &Letters) -> Option<Worked> {
+        let (name, to) = converted(text)?;
+        let key = only_name(name)?;
+        let solved = match letters.either(&key) {
+            None if letters.has(&key) => return None,
+            None => match self.resolve(name, letters)? {
+                Ok(answer) if !is_formula(&answer) => Some(answer),
+                _ if letters::plain_words(to).iter().skip(1).all(|w| is_unit(w)) => return Some(Err(format!("there's no number for {} yet", name.trim()))),
+                _ => return None,
+            },
+            Some(_) => None,
+        };
+        let value = solved.as_ref().map(Answer::alone).unwrap_or_default();
+        let options = letters.either(&key).unwrap_or_else(|| value.split(" or ").collect());
+        let mut mismatch = false;
+        let mut one = |number: &str| {
+            let worked = self.calculate(&format!("{}{to}", number.trim()));
+            mismatch |= worked.as_ref().is_err_and(|e| e == MISMATCH);
+            worked.ok().filter(Answer::plain).map(|a| a.answer)
+        };
+        let mut turns = false;
+        let all: Option<Vec<String>> = options.iter().map(|option| {
+            let Some((turn, rest)) = option.split_once('n') else { return one(option) };
+            turns = true;
+            let turn = one(turn)?;
+            let digits = turn.find(|c: char| !c.is_ascii_digit() && !"-.".contains(c)).unwrap_or(turn.len());
+            let turn = format!("{}n{}", &turn[..digits], &turn[digits..]);
+            let rest = rest.trim();
+            let Some(sign) = rest.chars().next() else { return Some(turn) };
+            let number = one(rest.strip_prefix(['+', '-', '−'])?)?;
+            Some(format!("{turn} {} {number}", if sign == '+' { '+' } else { '-' }))
+        }).collect();
+        if mismatch {
+            return Some(Err(MISMATCH.to_owned()));
+        }
+        let note = if turns { Some("n is any whole number".to_owned()) } else { solved.and_then(|a| a.note) };
+        Some(Ok(Answer { note, ..Answer::new(text.trim(), &all?.join(" or ")) }))
     }
 
     /// An answer with letters in it, written the way it's done at school.
@@ -459,7 +593,7 @@ impl Calc {
                 return None;
             }
             if shown != "x" {
-                for sign in ["=", "≈"] {
+                for sign in ["=", "≈", "≥", "≤", ">", "<"] {
                     answer.answer = answer.answer.replace(&format!("x {sign} "), &format!("{shown} {sign} "));
                 }
             }
@@ -566,8 +700,17 @@ impl Calc {
     /// anything from the lines above.
     fn equation(&self, text: &str, letters: &Letters) -> Option<Worked> {
         let read = letters.read(text, How { loose: true, ..self.how() })?;
+        if self.always(&read) {
+            return Some(Ok(Answer { solved: true, ..Answer::new(text, "true") }.with_note(TRIED)));
+        }
         if read.unknown.len() == 1 {
-            return self.solve(&read.unknown[0], None, text, letters);
+            let solved = self.solve(&read.unknown[0], None, text, letters);
+            // e^(iπ) = -1
+            let imaginary = || self.calculate(&read.sum.replace(read.stand_in("i")?, "i")).err().filter(|e| e == calc::ALWAYS);
+            if matches!(solved, Some(Err(_))) && imaginary().is_some() {
+                return Some(Ok(Answer { solved: true, ..Answer::new(text, "true") }));
+            }
+            return solved;
         }
         // "a = 2b + c" could only be about the first one.
         let first = only_name(text.split('=').next()?)?;
@@ -636,7 +779,19 @@ impl Calc {
             };
             let end = |text: &str| Letters::default().read(text.trim(), How { loose: true, constants: true, ..self.how() }).map(|r| r.sum);
             let sum = format!("integrate({}, {}, {}, {by})", read.sum, end(from)?, end(to)?);
-            return calc.symbolic(&sum, &format!("integral of {formula} from {} to {}", from.trim(), to.trim()));
+            // Without an answer, qalc leaves the ends out: ln(x) + C.
+            let out = calc.qalc(&sum, None).ok().filter(|out| !out.contains(" + C") && !out.contains('∫') && !out.contains(" = integrate("));
+            let Some(answer) = out.and_then(|out| understand(&out).ok()) else {
+                return Some(Err("that integral doesn't have an answer nw can find".to_owned()));
+            };
+            let (shown, decimal) = (self.formula(&answer), self.round(&answer.answer));
+            let answer = |a: &str| Answer::new(&format!("integral of {formula} from {} to {}", from.trim(), to.trim()), a);
+            if read.unknown.len() > 1 || number_len(decimal.trim_start_matches(['-', '−'])) == 0 || same(&shown, &decimal) {
+                return settled(&shown).then(|| Ok(answer(&shown)));
+            }
+            // Nobody knows what erf(1) is.
+            let strange = ["erf", "fresnel", "int(", "Si(", "Ci(", "Ei(", "li(", "gamma", "polylog"].iter().any(|name| shown.contains(name));
+            return Some(Ok(if strange || !settled(&shown) { answer(&decimal) } else { answer(&shown).with_note(&format!("≈ {decimal}")) }));
         }
         for words in ["roots of ", "the roots of ", "zeros of ", "the zeros of "] {
             let Some(formula) = after(words).filter(|f| !f.contains('=')) else { continue };
@@ -739,9 +894,13 @@ impl Calc {
             let worked = self.calculate(&typed).ok()?;
             return (worked.answer != text).then(|| Answer { reading: text.to_owned(), exact: None, note: None, ..worked });
         }
-        let unit = typed.split_once(' ')?.1;
+        let (number, unit) = typed.split_once(' ')?;
+        if unit == "mol" {
+            let particles = self.calculate(&format!("{number} mol to particles")).ok()?;
+            return answer(particles.answer);
+        }
         // Metric units are left alone, apart from putting them neatly.
-        let metric = letters::plain_words(unit).iter().all(|w| METRIC.contains(w));
+        let metric = !unit.starts_with('(') && letters::plain_words(unit).iter().all(|w| METRIC.contains(w));
         if !metric {
             let to = LIKED.iter().find(|(units, _)| units.split('|').any(|u| u == unit || u == unit.trim_end_matches('s'))).map(|(_, to)| *to);
             let tries = match to {
@@ -750,7 +909,7 @@ impl Calc {
             };
             for (sum, variation) in tries {
                 let worked = calc::prepared(&sum, self.pemdas).and_then(|sum| self.qalc(&sum, variation)).and_then(|out| understand(&out));
-                if let Ok(worked) = worked && worked.plain() && differs(&worked.answer) {
+                if let Ok(worked) = worked && worked.plain() && (unit.starts_with('(') || differs(&worked.answer)) {
                     return answer(worked.answer);
                 }
             }
@@ -767,7 +926,7 @@ const LIKED: &[(&str, &str)] = &[
     ("L|mL|liter|litre|milliliter|millilitre", "cm^3"),
     ("gallon|gal|liquid_pint|liquid_quart|barrel|bushel|peck", "L"),
     ("cup|fluid_ounce|tablespoon|teaspoon|dram", "mL"),
-    ("min|minute|hour|h|hr|hrs|mins|day|d|week|fortnight", "s"),
+    ("min|minute|hour|h|hr|hrs|mins|day|d|week|fortnight|(0.01 s)", "s"),
     ("month|year|yr|decade|(10 year)", "day"),
     ("pound|lb|lbs|stone|ton|short_ton|long_ton|slug|tonne", "kg"),
     ("ounce|oz|troy_ounce|grain", "g"),
@@ -775,7 +934,7 @@ const LIKED: &[(&str, &str)] = &[
     ("psi|atm|bar|torr|mmHg|mbar", "kPa"),
     ("horsepower|hp", "W"),
     ("inch|in|inches|inche", "cm"),
-    ("foot|ft|feet|yard|yd|fathom|rod|chain|(9 inch)|(18 inch)", "m"),
+    ("foot|ft|feet|yard|yd|fathom|rod|chain|(9 inch)|(18 inch)|(67 inch)", "m"),
     ("mile|mi|furlong|(3 mile)|nautical_mile", "km"),
     ("acre", "m^2"),
     ("hectare|ha", "m^2"),
@@ -925,9 +1084,28 @@ fn suffixes(text: &str) -> impl Iterator<Item = &str> {
     starts.map(|at| &text[at..]).filter(fine).filter(|part| only_name(part).is_none())
 }
 
+const TRIED: &str = "Checked with several different numbers";
+/// Numbers to try in a formula, with nothing special about them.
+const PLACES: [f64; 8] = [0.37, 1.21, 2.53, -0.83, -2.9, 4.11, 0.052, 7.9];
+
+/// Whether two formulas come to the same thing wherever both of them have a value.
+fn alike(a: &[Option<f64>], b: &[Option<f64>]) -> bool {
+    let both: Vec<(f64, f64)> = a.iter().zip(b).filter_map(|(a, b)| Some(((*a)?, (*b)?))).collect();
+    let near = |(a, b): &(f64, f64)| match a.abs().min(b.abs()) {
+        0.0 => (a - b).abs() < 1e-20,
+        _ => (a - b).abs() <= 1e-12 * a.abs().max(b.abs()),
+    };
+    both.len() > 3 && both.iter().all(near)
+}
+
 /// Whether qalc got anywhere with an equation or formula.
 fn settled(formula: &str) -> bool {
     !formula.is_empty() && !["solve(", "[", "\"", "∞", "undefined", "diff(", "factorial("].iter().any(|bad| formula.contains(bad))
+}
+
+/// The two parts of "x in deg". The second starts with the " in ".
+fn converted(text: &str) -> Option<(&str, &str)> {
+    [" in ", " to ", " as "].iter().find_map(|word| text.split_once(word).map(|(what, _)| text.split_at(what.len())))
 }
 
 /// Whether an answer still has letters in it that could be known.
@@ -974,7 +1152,7 @@ fn joined(formula: &str) -> String {
         if let Some(after) = rest.strip_prefix(" × ")
             && (after_name && after.starts_with(['\'', '"', '('])
                 || out.ends_with(|c: char| c.is_ascii_digit()) && after.starts_with('π')
-                || out.ends_with(|c: char| c.is_ascii_digit() || c == ')') && ["sin", "cos", "tan", "ln", "log"].iter().any(|f| after.starts_with(f)))
+                || out.ends_with(|c: char| c.is_ascii_digit() || c == ')') && ["sin", "cos", "tan", "sec", "csc", "cot", "ln", "log"].iter().any(|f| after.starts_with(f)))
         {
             rest = after;
             continue;
@@ -1204,6 +1382,12 @@ mod tests {
             V = 12 V, R = 4 ohm | I = V/R => 3 A
             F = GMm/r² | r => √(GMm/F) or -√(GMm/F)
             1/f = 1/u + 1/v | f => uv/(u + v)
+            F = ma | F = 10 N | m = 2 kg | a in ft/s² => 16.40419948 ft/s²
+            2x = 10 km | x in m => 5000 m
+            2x = 1 | x as a fraction => 1/2
+            F = ma | F = 10 N | m = 2 kg | a in kg => ! those measure different things
+            F = ma | m = 2 kg | a in m/s² => ! there's no number for a yet
+            sin(x) = sqrt(2)/2 | x in deg => 360n° + 135° or 360n° + 45°
             y = e^(kt) | t => ln(y)/k
             T = 2π√(l/g) | l => T²g/(4π²)
             V = 4/3πr³ | r => (3V/(4π))^(1/3)
@@ -1300,6 +1484,13 @@ mod tests {
             integral of x^2 from 0 to 3 => 9
             integral of 2t dt => t² + C
             integral of sin(x) from 0 to pi => 2
+            integral of e^(-x) from 0 to inf => 1
+            integral of 1/x from 1 to inf => ! that integral doesn't have an answer nw can find
+            1 + tan²(x) => sec²(x)
+            1/cos(x) => sec(x)
+            1 + tan²(x) = sec²(x) => true
+            sin(2x) = 2sin(x)cos(x) => true
+            sin(2x) = 2sin(x) => -
             ",
         );
     }
@@ -1350,6 +1541,13 @@ mod tests {
             log₂(1024) => 10
             6:2 => -
             1,5 + 2 => -
+            5th root of 100 => 2.511886432
+            5 quadrillion / 5 => 1 × 10¹⁵
+            $5 million / 4 => $1250000
+            1/∞ => 0
+            1/inf => 0
+            1/7 to the 20th decimal place => 0.14285714285714285714
+            sec(60°) => 2
             ",
         );
     }
@@ -1515,6 +1713,21 @@ mod tests {
             3 meters squared => 3 m²
             3 cubic meters => 3 m³
             2 m/s/s => 2 m/s²
+            3 quartic meters => 3 m⁴
+            1 foot in lightnanoseconds => 1.016703362 lightnanoseconds
+            10 miles in leagues => 3.333333333 leagues
+            1 GB/s in Mbps => 8000 Mbps
+            1 smoot in inches => 67 in
+            1 jiffy in seconds => 0.01 s
+            1 coulomb in electrons => 6.241509074 × 10¹⁸ electrons
+            6.02214076e23 atoms in moles => 1 mol
+            1 mol => 6.02214076 × 10²³ particles
+            1 mol in coulombs => ! those measure different things
+            2 as => 2 × 10⁻¹⁸ s
+            4.1 pH to hydronium concentration => 7.943282347 × 10⁻⁵ mol/L
+            speed of sound in water => 1482 m/s
+            speed of sound in steel => 5960 m/s
+            two kilometers per hour in m/s => 0.5555555556 m/s
             "#,
         );
     }
@@ -1593,6 +1806,9 @@ mod tests {
             5 m * 3 m => 15 m²
             100 over 4 => 25
             a = 2 | b = 3 | a + b => 5
+            m = 5 km | m in miles => 3.106855961 mi
+            F = ma | F = 10 N | m = 2 kg | a in ft/s² => 16.40419948 ft/s²
+            F = ma | m in ft => -
             r = 5 cm | A = πr² => 78.53981634 cm²
             m = 2 kg | a = 3 m/s² | F = ma => 6 N
             1914 - 1918 => -

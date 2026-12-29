@@ -9,11 +9,15 @@ use crate::letters::{self, plain_words};
 use crate::script::{self, Script};
 use crate::store::write_atomic;
 
+pub type Worked = Result<Answer, String>;
+
 pub const FUNCTIONS: &[&str] = &[
     "sqrt", "cbrt", "abs", "exp", "ln", "log", "sin", "cos", "tan", "asin", "acos", "atan", "arcsin", "arccos",
     "arctan", "sinh", "cosh", "tanh", "round", "floor", "ceil", "mean", "median", "min", "max", "gcd", "lcm",
-    "binomial", "perm", "root",
+    "binomial", "perm", "root", "sec", "csc", "cot", "arcsec", "arccsc", "arccot",
 ];
+/// What a mole or a charge can be counted in.
+pub const PARTICLES: &[&str] = &["atoms", "molecules", "particles", "ions", "electrons", "protons"];
 const CONSTANTS: &[&str] = &["pi", "π", "e"];
 /// Units recognised inside a note. The calculator box takes any that qalc knows.
 const UNITS: &[&str] = &[
@@ -42,7 +46,8 @@ const LONG_UNITS: &[&str] = &[
     "lightyear", "millennium",
 ];
 const PREFIXES: &[(&str, &str)] =
-    &[("kilo", "k"), ("centi", "c"), ("milli", "m"), ("micro", "µ"), ("nano", "n"), ("mega", "M"), ("giga", "G")];
+    &[("kilo", "k"), ("centi", "c"), ("milli", "m"), ("micro", "µ"), ("nano", "n"), ("mega", "M"), ("giga", "G"), ("tera", "T"),
+      ("pico", "p"), ("femto", "f"), ("atto", "a")];
 
 /// Settings for qalc, kept in a folder of our own because it saves changes to whichever it uses.
 const SETTINGS: &str = "[General]
@@ -66,11 +71,11 @@ mixed_units_conversion=0
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rounding {
     /// After the decimal point.
-    Places(u8),
+    Places(u16),
     /// Altogether.
-    Digits(u8),
+    Digits(u16),
     /// This many zeros at the end: 2 is the nearest hundred.
-    Zeros(u8),
+    Zeros(u16),
 }
 
 /// Works things out, with qalc's help.
@@ -249,7 +254,7 @@ pub fn find(line: &str) -> Option<&str> {
                 || (word == "of" && line[..at].trim_end().ends_with('%'));
             if skip && times {
                 continue;
-            } else if FUNCTIONS.contains(&if base == "log" { base } else { word }) && then == Some('(') {
+            } else if FUNCTIONS.contains(&if base == "log" { base } else { word }) && then == Some('(') && (word != "sec" || known::secant(line, at)) {
                 if skip {
                     continue;
                 }
@@ -303,7 +308,7 @@ pub fn find(line: &str) -> Option<&str> {
                 }
                 // The start of an item in a list.
                 '-' | '*' | '+' if spaced && line[..at].trim().is_empty() => (restart, after_letter) = (true, false),
-                _ if skip && "(){},+-*/^×÷·%!°√".contains(c) => continue,
+                _ if skip && "(){},+-*/^×÷·%!°√∞".contains(c) => continue,
                 '(' if start.is_none() && line[..at].ends_with(is_word) => skip = true,
                 '(' | '{' if c == '(' || line[..at].ends_with('^') => {
                     start.get_or_insert(at);
@@ -336,6 +341,10 @@ pub fn find(line: &str) -> Option<&str> {
                     start.get_or_insert(at);
                     works = true;
                     last = Last::Operator;
+                }
+                '∞' if !value => {
+                    start.get_or_insert(at);
+                    last = Last::Value;
                 }
                 ',' if depth > 0 && value => last = Last::Operator,
                 _ => {
@@ -456,8 +465,8 @@ fn reword(sum: &str) -> (String, bool) {
         let before = out.iter().rfind(|p| !p.trim().is_empty()).cloned();
         i += 1;
         match part {
-            "cubic" | "square" if is_word(next) => {
-                out.extend([parts[i + 1].clone(), if part == "cubic" { "^3" } else { "^2" }.into()]);
+            "cubic" | "square" | "quartic" if is_word(next) => {
+                out.extend([parts[i + 1].clone(), match part { "square" => "^2", "cubic" => "^3", _ => "^4" }.into()]);
                 i += 2;
             }
             "cubed" | "squared" if before.is_some() => {
@@ -469,7 +478,7 @@ fn reword(sum: &str) -> (String, bool) {
             "of" if before.as_deref() == Some("%") => out.push("*".into()),
             "Wh" | "kWh" | "MWh" | "mAh" => out.push(format!("({}*h)", part.trim_end_matches('h'))),
             // Here "in" isn't inches, and "as" isn't attoseconds.
-            "in" | "as" | "into" if before.is_some() && (is_word(next) || next.is_some_and(|n| n == "°") || parts[i..].concat().ends_with(" year)"))
+            "in" | "as" | "into" if before.is_some() && (is_word(next) || next.is_some_and(|n| n == "°") || known::has_no_name(parts[i..].concat().trim_start()))
                 && !next.is_some_and(|n| ["in", "to", "as", "into", "per", "x"].contains(&n.as_str())) =>
             {
                 out.push("to".into());
@@ -722,7 +731,7 @@ fn in_pi(degrees: i32) -> Option<String> {
 
 /// "sin(90)" in degrees.
 fn in_degrees(sum: &str) -> Option<String> {
-    ["sin", "cos", "tan"].iter().find_map(|name| {
+    ["sin", "cos", "tan", "sec", "csc", "cot"].iter().find_map(|name| {
         let (_, after) = sum.split_once(name)?;
         let number = after.trim_start_matches(['(', ' ']);
         let len = number_len(number);
@@ -734,7 +743,7 @@ fn in_degrees(sum: &str) -> Option<String> {
 /// Whether `sum` is nothing but the arcsine of something, or the like.
 fn is_angle(sum: &str) -> bool {
     let sum = sum.trim();
-    let name = ["sin", "cos", "tan"].iter().find_map(|name| {
+    let name = ["sin", "cos", "tan", "sec", "csc", "cot"].iter().find_map(|name| {
         ["^-1", "⁻¹", "^(-1)", "^{-1}"].iter().find_map(|power| sum.strip_prefix(&format!("{name}{power}")))
             .or_else(|| sum.strip_prefix("arc").or(sum.strip_prefix('a'))?.strip_prefix(name))
     });
@@ -755,6 +764,16 @@ pub const MISMATCH: &str = "those measure different things";
 /// What to say about "-1 K in C".
 pub const TOO_COLD: &str = "nothing is colder than absolute zero";
 pub const TOO_BIG: &str = "that's too big to work out";
+/// What qalc makes of 2 + 2 = 4, and of 2 + 2 = 5.
+pub const ALWAYS: &str = "that's always true";
+pub const NEVER: &str = "that's never true";
+
+/// Whether `text` is about how many atoms, or the like, there are in something.
+pub fn counts(text: &str) -> bool {
+    let Some((from, to)) = [" in ", " to "].iter().find_map(|w| text.rsplit_once(w)) else { return false };
+    let last = |text: &str| text.trim().rsplit(' ').next().is_some_and(|w| PARTICLES.contains(&w));
+    last(from) || last(to)
+}
 
 impl Calc {
     pub fn calculate(&self, sum: &str) -> Result<Answer, String> {
@@ -818,6 +837,7 @@ impl Calc {
         if let Some(answer) = self.huge_factorial(sum, &ready) {
             return answer;
         }
+        let about = about.or(filled.contains(known::JIFFY).then_some("Taking a jiffy as 1/100 s, but it can also be 1/60 s and others"));
         let mut note = about.map(str::to_owned);
         let conversion = ready.split_once(" to ").map(|(from, to)| (from.trim().to_owned(), to.trim().to_owned()));
         if let Some((from, to)) = &conversion {
@@ -833,22 +853,20 @@ impl Calc {
                 (answer.reading, answer.answer) = (sum.trim().to_owned(), format!("{} {name}", self.round(&answer.answer)));
                 return Ok(answer.with_note("A difference, not a temperature"));
             }
-            if let Some(periods) = to.strip_prefix('(').and_then(|t| t.strip_suffix(" year)")) {
+            if known::has_no_name(to) {
                 // qalc has no word for these, so it's asked how many of them there are.
-                let mut answer = understand(&self.qalc(&format!("({from}) / ({periods} year)"), None)?)?;
+                let mut answer = understand(&self.qalc(&format!("({from}) / ({to})"), Some("plain"))?)?;
                 if answer.answer.contains(char::is_alphabetic) {
                     return Err(MISMATCH.to_owned());
                 }
-                answer.answer = format!("{} {}", answer.answer, sum.rsplit(' ').next().unwrap_or_default());
+                let typed = [" in ", " to ", " as ", " into "].iter().filter_map(|w| Some(sum.rfind(w)? + w.len())).max();
+                let typed = typed.map_or(to.as_str(), |at| sum[at..].trim());
+                (answer.reading, answer.answer, answer.exact) = (sum.trim().to_owned(), format!("{} {typed}", self.round(&answer.answer)), None);
+                answer.note = note.or(answer.note);
                 return Ok(answer);
             }
-            if let Some(what) = ["atoms", "molecules", "particles", "ions", "electrons"].iter().find(|w| *w == to) {
-                let mut answer = understand(&self.qalc(&format!("({from}) * avogadro"), Some("plain"))?)?;
-                if answer.answer.contains(char::is_alphabetic) {
-                    return Err(MISMATCH.to_owned());
-                }
-                (answer.reading, answer.answer) = (sum.trim().to_owned(), format!("{} {what}", self.round(&answer.answer)));
-                return Ok(answer);
+            if let Some(answer) = self.particles(from, to) {
+                return answer.map(|answer| Answer { reading: sum.trim().to_owned(), exact: None, ..answer });
             }
             // Angles without a unit: π/6 to degrees, and 30 to radians.
             let bare = !plain_words(from).iter().any(|w| !["pi", "π", "sqrt"].contains(w)) && !from.contains('°');
@@ -943,6 +961,38 @@ impl Calc {
         answer.answer = self.round(&answer.answer);
         answer.note = note.or(answer.note);
         Ok(answer)
+    }
+
+    /// Moles and charges as so many atoms or electrons, and the other way around.
+    fn particles(&self, from: &str, to: &str) -> Option<Worked> {
+        let plain = |sum: String| self.qalc(&sum, Some("plain")).and_then(|out| understand(&out));
+        let to = to.strip_prefix("the ").unwrap_or(to);
+        let wanted = to.strip_prefix("number of ").unwrap_or(to);
+        let charged = |what: &str| ["electrons", "protons"].contains(&what);
+        if PARTICLES.contains(&wanted) {
+            let is_number = |a: &Answer| !a.answer.contains(char::is_alphabetic);
+            let moles = match plain(format!("({from}) * avogadro")) {
+                Ok(answer) => Some(answer).filter(is_number),
+                Err(e) => return Some(Err(e)),
+            };
+            let charge = || plain(format!("({from}) / elementary_charge")).ok().filter(is_number);
+            let found = moles.or_else(|| charge().filter(|_| charged(wanted)));
+            return Some(found.map(|a| Answer { answer: format!("{} {wanted}", self.round(&a.answer)), ..a }).ok_or(MISMATCH.to_owned()));
+        }
+        let (count, what) = PARTICLES.iter().find_map(|w| Some((from.strip_suffix(w)?.trim_end(), *w)))?;
+        if count.is_empty() || count.contains(char::is_alphabetic) && number_len(count) != count.len() {
+            return None;
+        }
+        let moles = ["mol", "mole", "moles"].iter().any(|m| to.ends_with(m));
+        let sum = match moles {
+            true => format!("({count}) / avogadro to {to}"),
+            false if charged(what) => format!("({count}) * elementary_charge to {to}"),
+            false => return None,
+        };
+        // How many times one of what it should be in goes into it is just a number, if they fit.
+        let fits = moles || plain(format!("({count}) * elementary_charge / (1 {to})")).is_ok_and(|a| !a.answer.contains(char::is_alphabetic));
+        let answer = if fits { plain(sum) } else { Err(MISMATCH.to_owned()) };
+        Some(answer.map(|a| Answer { answer: self.round(&a.answer), ..a }))
     }
 
     /// The first digits of a factorial that could take qalc too long to work out in full.
@@ -1290,27 +1340,37 @@ pub fn understand(out: &str) -> Result<Answer, String> {
     if warning.as_ref().is_some_and(|w| w.contains("overflow")) {
         return Err(TOO_BIG.to_owned());
     }
+    // √(x²) = x comes back as x ≥ 0.
+    if results.len() > 1 && line.starts_with("x ") && [" ≥ ", " ≤ ", " > ", " < "].iter().any(|sign| line.contains(sign)) {
+        return Ok(Answer { solved: true, ..Answer::new(results[results.len() - 2], line) });
+    }
     // The first sign that isn't inside something like solve(x² = 4).
     let depth = |at: usize| line[..at].matches('(').count().saturating_sub(line[..at].matches(')').count());
     let signs = line.match_indices(" = ").chain(line.match_indices(" ≈ ")).map(|(at, _)| at);
     let Some(at) = signs.filter(|at| depth(*at) == 0).min() else {
+        // It's just how qalc works, and not what's wrong.
+        warning.take_if(|w| w.starts_with("Unknown variables"));
         return Err(warning.unwrap_or_else(|| "that isn't a sum".to_owned()));
     };
     let solved = results.len() > 1 && results[results.len() - 2].contains(" = ");
     let reading = if solved { results[results.len() - 2].trim_end_matches(" ≈") } else { &line[..at] };
     let answer = if solved { line } else { after_last_sign(line) };
     let limit = answer == "−∞" && (reading.contains("ln(") || reading.contains("log("));
-    if limit {
+    // 5 + ∞ is still ∞, but ∞ - ∞ could be anything.
+    let infinite = reading.contains('∞') && ["+∞", "−∞"].contains(&answer);
+    let answer = if infinite { answer.trim_start_matches('+') } else { answer };
+    if infinite {
+    } else if limit {
         note = Some("It drops forever on the way to 0".to_owned());
     } else if ["tan(1.570796327)", "tan(4.71238898)"].contains(&answer) {
         return Err("the tangent has no value there".to_owned());
-    } else if answer == reading && !answer.contains('\'') || answer.contains('∞') {
+    } else if answer == reading && !answer.contains('\'') || answer.contains('∞') || answer.ends_with(" / 0") {
         return Err(warning.unwrap_or_else(|| "there's no answer to that".to_owned()));
     }
     match answer {
-        "true" => return Err("that's always true".to_owned()),
+        "true" => return Err(ALWAYS.to_owned()),
         "false" if reading.contains(['x', 'y', 'z']) => return Err("no real number makes that true".to_owned()),
-        "false" => return Err("that's never true".to_owned()),
+        "false" => return Err(NEVER.to_owned()),
         _ if reading.starts_with("save(") => return Err("there's nothing to work out".to_owned()),
         _ => {}
     }
@@ -1380,10 +1440,23 @@ pub fn pretty(answer: &str) -> String {
             out.truncate(out.trim_end_matches('0').trim_end_matches('.').len());
         }
         if len > sign && (power || start.ends_with(|c: char| c.is_ascii_digit())) {
-            if !power {
+            // 1/2E29 is 1/(2 × 10²⁹).
+            let number = out.rfind(|c: char| !c.is_ascii_digit() && c != '.').map_or(0, |at| at + out[at..].chars().next().map_or(1, char::len_utf8));
+            let below = !power && out[..number].ends_with('/');
+            if below && out[number..] == *"1" {
+                out.truncate(number);
+                out.push_str("10");
+            } else if !power {
+                if below {
+                    out.insert(number, '(');
+                }
                 out.push_str(" × 10");
             }
+            let bracket = below && out[number..].starts_with('(');
             out.extend(end[..len].chars().filter_map(|c| Script::Super.convert(c)));
+            if bracket {
+                out.push(')');
+            }
             rest = &end[len..];
         } else {
             out.push_str(&rest[at..=at]);
@@ -1674,14 +1747,15 @@ mod tests {
             ("solve(x^2=4)", Ok("= 2 or -2")),
             ("2^x + log(x) = 3", Ok("x ≈ 1.497990825")),
             ("25 celsius + 5 celsius", Ok("= 30 °C")),
+            ("2+2=4", Ok("true")),
+            ("2+2=5", Ok("false")),
+            ("e^(iπ) = -1", Ok("true")),
         ]);
     }
 
     #[test]
     fn says_what_is_wrong() {
         check(&[
-            ("2+2=5", Err("that's never true")),
-            ("2+2=4", Err("that's always true")),
             ("x^2 + 1 = 0", Err("no real number makes that true")),
             ("3 +", Err("something is missing from that sum")),
             ("hello everyone", Err("that isn't a sum")),

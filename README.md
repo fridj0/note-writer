@@ -57,14 +57,17 @@ and it also works for things that aren't clearly sums, such as a single letter. 
 |---|---|
 | Sums | `sqrt(69420) =`, `3^2 =`, `4**3 =`, `20% of 50 =` |
 | Units | `5 kg * 9.8 m/s^2 =`, `5 cm x 3 cm =` |
-| Conversions | `5 km in miles =`, `68 F in C =`, `185 cm in feet and inches =` |
+| Conversions | `5 km in miles =`, `68 F in C =`, `185 cm in feet and inches =`, `1 foot in lightnanoseconds =` |
+| Roots | `5th root of 100 =`, `cbrt(27) =` |
+| Trig | `sin(30°) =`, `sec(60°) =`, and `1 + tan²(x) =` is sec²(x) |
+| True or false | `1 + tan²(x) = sec²(x) =` is true |
 | Fractions | `1.5 as a fraction =`, and `0.1111111 as a fraction =` is 1/9 |
 | Constants | `pi =`, `Avogadro's number / 2 =`, `speed of light in km/s =` |
-| Chemistry | `molar mass of Ca(OH)₂ =`, `36 g / molar mass of H₂O =` |
+| Chemistry | `molar mass of Ca(OH)₂ =`, `36 g / molar mass of H₂O =`, `2 mol in atoms =`, `4.1 pH to hydronium concentration =` |
 | What a unit is made of | `1 ohm =` is 1 V/A |
 | In words | `three meters per second squared =`, `the square root of 144 =`, `average of 4, 8 and 15 =` |
 | Money | `$5 * 3 =` is $15 |
-| Rounding | `1/7 to 20 digits =`, `2/3 to 3 decimal places =` |
+| Rounding | `1/7 to 20 digits =`, `2/3 to 3 decimal places =`, `1/7 to the 20th decimal place =` |
 | Huge factorials | `1000000000! =` is 9.904626579 × 10⁸⁵⁶⁵⁷⁰⁵⁵²² |
 | Algebra | `(x+1)² =`, `factor x² - 4 =`, `derivative of x³ =`, `integral of x^2 from 0 to 3 =` |
 
@@ -75,6 +78,7 @@ It also remembers what you wrote higher up in the same note:
 | `x + 3 = 5` | `x =` | 2 |
 | `m = 5 kg` and `a = 3 m/s²` | `F = ma =` | 15 N |
 | `F = ma` | `a =` | F/m |
+| `F = ma`, `F = 10 N` and `m = 2 kg` | `a in ft/s² =` | 16.40419948 ft/s² |
 | `v = u + at`, `u = 5 m/s`, `a = 2 m/s²` and `v = 11 m/s` | `t =` | 3 s |
 | `f(x) = x² + 1` | `f(3) =` | 10 |
 
