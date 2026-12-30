@@ -26,7 +26,7 @@ WANTED = (
     "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎"
     + "".join(SUPER.values())
     + "".join(SUB.values())
-    + "─│┌┐└┘├┤┬┴┼█▌▐▀▄░▒▓"
+    + "─│┌┐└┘├┤┬┴┼╭╮╰╯█▌▐▀▄░▒▓■□"
     + "►▼•–—‘’“”„…′″€™†‡‰✓✗"
     + "←↑→↓↔⇒⇔⇌≤≥≠≈≡−√∞∈∉∅∪∩⊂⊆∀∃∧∨∑"
     + "".join(chr(c) for c in range(0xA0, 0x100))
@@ -129,6 +129,13 @@ def add_small_letters(size, source, width, height, glyphs):
                 glyphs[raised] = place(rows, width, height, baseline, own_baseline)
 
 
+def hollow(rows, stroke):
+    """Only the outline of a filled square."""
+    top, bottom, left, right = box(rows)
+    inside = lambda y, x: top + stroke <= y <= bottom - stroke and left + stroke <= x <= right - stroke
+    return [[0 if inside(y, x) else v for x, v in enumerate(r)] for y, r in enumerate(rows)]
+
+
 def write_psf(path, width, height, glyphs):
     """PSF version 2, with ASCII at its own positions as the kernel expects."""
     slots = [None] * 512
@@ -173,6 +180,9 @@ def main():
     for size in SIZES:
         width, height, glyphs = read_bdf(source / f"ter-u{size}n.bdf")
         add_small_letters(size, source, width, height, glyphs)
+        # Terminus has a filled square but no empty one to go with it.
+        top, bottom, _, _ = box(glyphs["─"])
+        glyphs.setdefault("□", hollow(glyphs["■"], bottom - top + 1))
         for char, like in SAME_AS.items():
             glyphs.setdefault(char, glyphs[like])
         missing = [c for c in WANTED if c not in glyphs]

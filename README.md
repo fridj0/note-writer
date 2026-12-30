@@ -114,8 +114,11 @@ Ctrl+Backspace and Ctrl+Delete delete a word.
 
 View > Colours has 11 sets of colours, including a light one and green and amber screens.
 
-On battery, the bottom line shows the charge left and how many watts the whole laptop is
+On battery, the top line shows the charge left and how many watts the whole laptop is
 using, updated once a minute. A `+` means it is plugged in.
+
+The box you are in has a brighter edge. Its edges say which note is open, whether it is
+saved, how long it is, and the time. Screens smaller than 70 by 16 characters leave the boxes out.
 
 Notes save two seconds after you stop typing. To keep them in another folder, choose
 Note > Change the notes folder. Notes you already have stay where they are. Deleted notes go to

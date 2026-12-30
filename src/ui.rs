@@ -14,15 +14,18 @@ use crate::app::{App, Ask, Item, MENUS, Menu, Picker, Popup, SideRow, place};
 use crate::library::split_date;
 use crate::md::{self, Tag};
 use crate::script::Script;
+use crate::system::Battery;
 use crate::theme::{Slot, Theme};
 use crate::view::cells;
 
 /// The widest a line of text gets, which keeps it comfortable to read.
 const COLUMN: u16 = 72;
 const SIDEBAR: u16 = 30;
+/// The smallest screen that has room for boxes around things.
+const BOXES_FROM: (u16, u16) = (70, 16);
 /// Characters drawn by nw itself, which the console fonts must have.
 #[cfg(test)]
-pub const SYMBOLS: &str = "•│✓─►▼…“”┌┐└┘·←→↑↓";
+pub const SYMBOLS: &str = "•│✓─►▼…“”╭╮╰╯├┤█▀▄■□·←→↑↓";
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
@@ -34,14 +37,20 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     let mut body = area;
+    let boxed = !app.text_only && area.width >= BOXES_FROM.0 && area.height >= BOXES_FROM.1;
     // Messages still need somewhere to appear when the bars are hidden.
-    let bar_needed = !app.text_only
-        || app.message.is_some()
-        || app.script.is_some()
-        || app.ed.marking()
-        || app.asked()
-        || matches!(app.popup, Some(Popup::Find(_) | Popup::Menu(_)));
-    if bar_needed {
+    let bar_needed = if boxed {
+        bar_has_news(app)
+    } else {
+        !app.text_only
+            || app.message.is_some()
+            || app.script.is_some()
+            || app.ed.marking()
+            || app.asked()
+            || matches!(app.popup, Some(Popup::Find(_) | Popup::Menu(_)))
+    };
+    // With boxes it covers their bottom edge for a while, so the text never moves.
+    if bar_needed && !boxed {
         body.height -= 1;
     }
     let bar = Rect { y: area.bottom() - 1, height: 1, ..area };
@@ -52,22 +61,34 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     if app.home {
+        if boxed {
+            body = home_box(buf, body, app);
+        }
         home(buf, body, app);
     } else {
         let roomy = area.width >= SIDEBAR + 50;
         if app.sidebar && !app.text_only && (roomy || app.side_focus) {
-            let side = Rect { width: SIDEBAR.min(area.width / 2), ..body };
-            sidebar(buf, side, app);
+            // The edges of its box take up two columns.
+            let width = if boxed { SIDEBAR + 2 } else { SIDEBAR };
+            let side = Rect { width: width.min(area.width / 2), ..body };
+            sidebar(buf, side, app, boxed);
             body.x += side.width;
             body.width -= side.width;
         }
-        text(buf, body, app);
+        if boxed {
+            let inner = note_box(buf, body, app);
+            let shown = text(buf, inner, app, 0);
+            let edge = Rect { x: inner.right(), width: 1, ..inner };
+            scrollbar(buf, edge, shown, app.ed.text().len(), theme);
+        } else {
+            text(buf, body, app, u16::from(body.height > 10));
+        }
     }
     if bar_needed {
-        status(buf, bar, app);
+        status(buf, bar, app, boxed);
     }
     if menus_shown || matches!(app.popup, Some(Popup::Menu(_))) {
-        menus(buf, area, app);
+        menus(buf, area, app, boxed);
     }
     match &app.popup {
         Some(Popup::Pick(p)) => picker(buf, area, p, theme),
@@ -147,12 +168,67 @@ fn highlight(buf: &mut Buffer, line: Rect, chosen: bool, back: Slot, theme: Them
     back
 }
 
+// --- boxes ---
+
+/// How the edge of a box looks. The one in use stands out, and the rest are only just there.
+fn edge(in_use: bool, theme: Theme) -> Style {
+    theme.style(if in_use { Slot::Blue } else { Slot::Select }, Slot::Back)
+}
+
+/// Draw the edge of a box, and return the space inside it.
+fn border(buf: &mut Buffer, r: Rect, style: Style) -> Rect {
+    let (right, bottom) = (r.right() - 1, r.bottom() - 1);
+    for x in r.x..=right {
+        buf[(x, r.y)].set_symbol("─").set_style(style);
+        buf[(x, bottom)].set_symbol("─").set_style(style);
+    }
+    for y in r.y..=bottom {
+        buf[(r.x, y)].set_symbol("│").set_style(style);
+        buf[(right, y)].set_symbol("│").set_style(style);
+    }
+    for (x, y, s) in [(r.x, r.y, "╭"), (right, r.y, "╮"), (r.x, bottom, "╰"), (right, bottom, "╯")] {
+        buf[(x, y)].set_symbol(s).set_style(style);
+    }
+    Rect { x: r.x + 1, y: r.y + 1, width: r.width.saturating_sub(2), height: r.height.saturating_sub(2) }
+}
+
+/// Write in the edge of a box after one more piece of line, as in "─┤ Notes ├", without
+/// going past `right`. Returns the end column.
+#[allow(clippy::too_many_arguments)]
+fn label(
+    buf: &mut Buffer, x: u16, y: u16, right: u16, parts: &[(&str, Slot)], back: Slot, edge: Style, theme: Theme,
+) -> u16 {
+    // The ends and the spaces inside them, and at least one letter.
+    if x + 6 > right {
+        return x;
+    }
+    let space = theme.style(Slot::Text, back);
+    let mut at = put(buf, x + 1, y, 1, "┤", edge);
+    at = put(buf, at, y, 1, " ", space);
+    for (text, slot) in parts {
+        at = put(buf, at, y, (right - 2).saturating_sub(at), text, theme.style(*slot, back));
+    }
+    at = put(buf, at, y, 1, " ", space);
+    put(buf, at, y, 1, "├", edge)
+}
+
+/// The same, but ending just before one more piece of line at `right`. Returns the start column.
+fn label_right(
+    buf: &mut Buffer, right: u16, y: u16, parts: &[(&str, Slot)], back: Slot, edge: Style, theme: Theme,
+) -> u16 {
+    let width = parts.iter().map(|(text, _)| text.width()).sum::<usize>() as u16 + 4;
+    let x = right.saturating_sub(width);
+    label(buf, x.saturating_sub(1), y, right, parts, back, edge, theme);
+    x
+}
+
 // --- the menus ---
 
-fn menus(buf: &mut Buffer, area: Rect, app: &App) {
+fn menus(buf: &mut Buffer, area: Rect, app: &App, boxed: bool) {
     let theme = app.theme;
-    let on = |slot| theme.style(slot, Slot::Panel);
-    let (y, right) = (area.y, area.right() - 1);
+    let back = if boxed { Slot::Back } else { Slot::Panel };
+    let on = |slot| theme.style(slot, back);
+    let (y, mut right) = (area.y, area.right() - 1);
     fill(buf, Rect { height: 1, ..area }, on(Slot::Text));
     let open = match &app.popup {
         Some(Popup::Menu(menu)) => Some(menu),
@@ -168,15 +244,46 @@ fn menus(buf: &mut Buffer, area: Rect, app: &App) {
         let style = if chosen { theme.style(Slot::Bright, Slot::Select) } else { on(Slot::Text) };
         x = put(buf, x, y, right.saturating_sub(x), &format!(" {name} "), style);
     }
+    if boxed && let Some(b) = app.battery() {
+        right = battery(buf, right, y, b, area.width >= 90, back, theme).saturating_sub(3);
+    }
     if let Some(menu) = open {
         dropdown(buf, area, under, menu, theme);
     } else if app.popup.is_none() {
         let hint = [("Esc", if app.side_focus && !app.home { "Back to writing" } else { "Menus" })];
         let start = right.saturating_sub(keys_width(&hint));
         if start > x {
-            keys(buf, start, y, right, &hint, Slot::Panel, theme);
+            keys(buf, start, y, right, &hint, back, theme);
         }
     }
+}
+
+/// Show the battery so that it ends at `right`, perhaps with a meter. Returns the start column.
+fn battery(buf: &mut Buffer, right: u16, y: u16, b: &Battery, meter: bool, back: Slot, theme: Theme) -> u16 {
+    const CELLS: u16 = 10;
+    let on = |slot| theme.style(slot, back);
+    let low = b.percent <= 15 && !b.charging;
+    let mut right = right;
+    if let Some(watts) = b.watts {
+        right = put_right(buf, right, y, &format!("{watts:.1} W"), on(Slot::Dim)).saturating_sub(1);
+    }
+    if meter {
+        let full = match b.percent {
+            _ if low => Slot::Red,
+            0..=40 if !b.charging => Slot::Amber,
+            _ => Slot::Green,
+        };
+        // Never quite empty while the laptop is still running.
+        let filled = (u16::from(b.percent) * CELLS + 50).div_euclid(100).clamp(1, CELLS);
+        let start = right.saturating_sub(CELLS);
+        for i in 0..CELLS {
+            let (symbol, slot) = if i < filled { ("■", full) } else { ("□", Slot::Dim) };
+            put(buf, start + i, y, 1, symbol, on(slot));
+        }
+        right = start.saturating_sub(1);
+    }
+    let sign = if b.charging { "+" } else { "" };
+    put_right(buf, right, y, &format!("{sign}{}%", b.percent), on(if low { Slot::Red } else { Slot::Text }))
 }
 
 fn dropdown(buf: &mut Buffer, area: Rect, x: u16, menu: &Menu, theme: Theme) {
@@ -187,7 +294,7 @@ fn dropdown(buf: &mut Buffer, area: Rect, x: u16, menu: &Menu, theme: Theme) {
     let frame = Rect { x: x.min(area.right() - width), y: area.y + 1, width, height };
     let on = |slot| theme.style(slot, Slot::Panel);
     fill(buf, frame, on(Slot::Text));
-    border(buf, frame, on(Slot::Dim));
+    border(buf, frame, on(Slot::Blue));
     let rows = height.saturating_sub(2) as usize;
     let first = (menu.item + 1).saturating_sub(rows);
     for (i, (_, name, key)) in items.iter().enumerate().skip(first).take(rows) {
@@ -202,6 +309,19 @@ fn dropdown(buf: &mut Buffer, area: Rect, x: u16, menu: &Menu, theme: Theme) {
 }
 
 // --- the home screen ---
+
+/// Draw the box around the home screen, and return the space inside it.
+fn home_box(buf: &mut Buffer, area: Rect, app: &App) -> Rect {
+    let theme = app.theme;
+    let edge = edge(app.popup.is_none(), theme);
+    let inner = border(buf, area, edge);
+    let (left, right, bottom) = (area.x + 1, area.right() - 2, area.bottom() - 1);
+    label(buf, left, area.y, right, &[("Home", Slot::BrightAmber)], Slot::Back, edge, theme);
+    let keys = [("↑↓", Slot::Bright), (" Choose  ", Slot::Dim), ("Enter", Slot::Bright), (" Open", Slot::Dim)];
+    label(buf, left, bottom, right, &keys, Slot::Back, edge, theme);
+    label_right(buf, right, bottom, &[(&clock(), Slot::Text)], Slot::Back, edge, theme);
+    inner
+}
 
 fn home(buf: &mut Buffer, area: Rect, app: &App) {
     let theme = app.theme;
@@ -264,10 +384,52 @@ fn home(buf: &mut Buffer, area: Rect, app: &App) {
 
 // --- the note ---
 
-fn text(buf: &mut Buffer, area: Rect, app: &mut App) {
+/// Draw the box around the note, with what's worth knowing about it in the edges.
+/// Returns the space inside it.
+fn note_box(buf: &mut Buffer, area: Rect, app: &mut App) -> Rect {
+    let theme = app.theme;
+    let edge = edge(app.popup.is_none() && !app.side_focus, theme);
+    let inner = border(buf, area, edge);
+    let (left, right, bottom) = (area.x + 1, area.right() - 2, area.bottom() - 1);
+
+    let start = label_right(buf, right, area.y, &[state(app)], Slot::Back, edge, theme);
+    let (class, title) = app.library.name_of(&app.doc.path);
+    let name = [(class.as_str(), Slot::Blue), (" / ", Slot::Dim), (title.as_str(), Slot::Bright)];
+    let name = if class.is_empty() { &name[2..] } else { &name[..] };
+    label(buf, left, area.y, start.saturating_sub(2), name, Slot::Back, edge, theme);
+
+    let start = label_right(buf, right, bottom, &[(&clock(), Slot::Text)], Slot::Back, edge, theme);
+    let counts = counts(app, true);
+    label(buf, left, bottom, start.saturating_sub(2), &[(&counts, Slot::Dim)], Slot::Back, edge, theme);
+    inner
+}
+
+/// Show in a box's right edge which part of a note is on screen, to half a row.
+/// `whole` is the length of the note.
+fn scrollbar(buf: &mut Buffer, edge: Rect, shown: Range<usize>, whole: usize, theme: Theme) {
+    let hidden = whole.saturating_sub(shown.len());
+    if hidden == 0 || edge.height == 0 {
+        return;
+    }
+    let halves = edge.height as usize * 2;
+    let size = (halves * shown.len() / whole).clamp(2, halves - 1);
+    let start = (halves - size) * shown.start.min(hidden) / hidden;
+    let covers = |half: usize| (start..start + size).contains(&half);
+    for (i, y) in (edge.y..edge.bottom()).enumerate() {
+        let symbol = match (covers(2 * i), covers(2 * i + 1)) {
+            (true, true) => "█",
+            (true, false) => "▀",
+            (false, true) => "▄",
+            (false, false) => continue,
+        };
+        buf[(edge.x, y)].set_symbol(symbol).set_style(theme.style(Slot::Dim, Slot::Back));
+    }
+}
+
+/// Draw the note below `top` empty rows. Returns which part of it is on screen.
+fn text(buf: &mut Buffer, area: Rect, app: &mut App, top: u16) -> Range<usize> {
     // One spare column on the right, for the cursor at the end of a full row.
     let width = COLUMN.min(area.width.saturating_sub(5));
-    let top = u16::from(area.height > 10);
     let inner = Rect {
         x: area.x + (area.width - width) / 2,
         y: area.y + top,
@@ -285,6 +447,10 @@ fn text(buf: &mut Buffer, area: Rect, app: &mut App) {
     let theme = app.theme;
     let source = app.ed.text();
     let rows = app.view.visible(&app.ed);
+    let shown = match (rows.first(), rows.last()) {
+        (Some((first, a)), Some((last, b))) => first + a.start..last + b.end,
+        _ => 0..source.len(),
+    };
     let cursor = app.ed.cursor();
     let selection = app.ed.selection().unwrap_or(0..0);
     let (hits, current): (&[Range<usize>], usize) = match &app.popup {
@@ -365,6 +531,7 @@ fn text(buf: &mut Buffer, area: Rect, app: &mut App) {
         let cell = &mut buf[(x, y)];
         cell.set_style(theme.style(Slot::Back, Slot::Amber));
     }
+    shown
 }
 
 /// Which match covers position `at`. They are in order and don't overlap.
@@ -394,9 +561,24 @@ fn tag_style(theme: Theme, tag: Tag) -> Style {
 
 // --- the sidebar ---
 
-fn sidebar(buf: &mut Buffer, area: Rect, app: &App) {
+fn sidebar(buf: &mut Buffer, area: Rect, app: &App, boxed: bool) {
     let theme = app.theme;
-    fill(buf, area, theme.style(Slot::Text, Slot::Panel));
+    let ground = if boxed { Slot::Back } else { Slot::Panel };
+    // Without a box, a blank row does the job of its top edge.
+    let (area, top) = if boxed {
+        let edge = edge(app.side_focus && app.popup.is_none(), theme);
+        let (left, right) = (area.x + 1, area.right() - 2);
+        let inner = border(buf, area, edge);
+        label(buf, left, area.y, right, &[("Notes", Slot::BrightAmber)], ground, edge, theme);
+        if !app.side_focus {
+            let keys = [("Ctrl+B", Slot::Bright), (" Choose here", Slot::Dim)];
+            label(buf, left, area.bottom() - 1, right, &keys, ground, edge, theme);
+        }
+        (inner, 0)
+    } else {
+        fill(buf, area, theme.style(Slot::Text, ground));
+        (area, 1)
+    };
     let rows = app.side_rows();
     let hints: &[&[(&str, &str)]] = match app.side_focus {
         _ if area.height < 10 => &[],
@@ -405,14 +587,16 @@ fn sidebar(buf: &mut Buffer, area: Rect, app: &App) {
             &[("r", "Rename"), ("m", "Move")],
             &[("d", "Trash"), ("c", "New class")],
         ],
+        false if boxed => &[],
         false => &[&[("Ctrl+B", "Choose here")]],
     };
-    let list_height = (area.height as usize).saturating_sub(2 + hints.len());
+    let gap = usize::from(!boxed || !hints.is_empty());
+    let list_height = (area.height as usize).saturating_sub(top as usize + gap + hints.len());
     let first = (app.side_at + 1).saturating_sub(list_height);
     for (i, row) in rows.iter().enumerate().skip(first).take(list_height) {
-        let y = area.y + 1 + (i - first) as u16;
+        let y = area.y + top + (i - first) as u16;
         let selected = app.side_focus && i == app.side_at;
-        let back = highlight(buf, Rect { y, height: 1, ..area }, selected, Slot::Panel, theme);
+        let back = highlight(buf, Rect { y, height: 1, ..area }, selected, ground, theme);
         let faint = theme.style(if selected { Slot::Text } else { Slot::Dim }, back);
         match row {
             SideRow::New => {
@@ -443,13 +627,47 @@ fn sidebar(buf: &mut Buffer, area: Rect, app: &App) {
         }
     }
     for (i, hint) in hints.iter().rev().enumerate() {
-        keys(buf, area.x + 1, area.bottom() - 1 - i as u16, area.right(), hint, Slot::Panel, theme);
+        keys(buf, area.x + 1, area.bottom() - 1 - i as u16, area.right(), hint, ground, theme);
     }
 }
 
 // --- the bottom line ---
 
-fn status(buf: &mut Buffer, area: Rect, app: &mut App) {
+/// Whether the bottom line has something to say that isn't in the edges of the boxes.
+fn bar_has_news(app: &App) -> bool {
+    match &app.popup {
+        Some(Popup::Find(_) | Popup::Menu(_)) => return true,
+        // A question shows its own errors.
+        Some(Popup::Ask(_)) => return app.message.as_ref().is_some_and(|m| !m.error),
+        Some(Popup::Pick(_)) => return app.message.is_some(),
+        None => {}
+    }
+    app.message.is_some() || !app.home && (app.sum().is_some() || app.script.is_some() || app.ed.marking())
+}
+
+fn clock() -> String {
+    Local::now().format("%H:%M").to_string()
+}
+
+/// How long the note is, such as "214 words · 1.2 kB".
+fn counts(app: &mut App, with_size: bool) -> String {
+    let words = match app.words() {
+        1 => "1 word".to_owned(),
+        n => format!("{n} words"),
+    };
+    if with_size { format!("{words} · {}", size(app.size())) } else { words }
+}
+
+/// Whether the note is saved.
+fn state(app: &App) -> (&'static str, Slot) {
+    match app.dirty() {
+        true => ("editing", Slot::Amber),
+        false if app.ed.text().is_empty() => ("new", Slot::Green),
+        false => ("saved", Slot::Green),
+    }
+}
+
+fn status(buf: &mut Buffer, area: Rect, app: &mut App, boxed: bool) {
     let theme = app.theme;
     let on = |slot| theme.style(slot, Slot::Panel);
     fill(buf, area, on(Slot::Text));
@@ -495,16 +713,10 @@ fn status(buf: &mut Buffer, area: Rect, app: &mut App) {
 
     // Right to left, so the note's name gets whatever room is left.
     let mut right = right;
-    if let Some(b) = app.battery() {
-        let slot = if b.percent <= 15 && !b.charging { Slot::Red } else { Slot::Text };
-        let sign = if b.charging { "+" } else { "" };
-        if let Some(watts) = b.watts {
-            right = put_right(buf, right, y, &format!("{watts:.1} W"), on(Slot::Dim)).saturating_sub(1);
-        }
-        right = put_right(buf, right, y, &format!("{sign}{}%", b.percent), on(slot)).saturating_sub(3);
+    if !boxed && let Some(b) = app.battery() {
+        right = battery(buf, right, y, b, false, Slot::Panel, theme).saturating_sub(3);
     }
-    let clock = Local::now().format("%H:%M").to_string();
-    right = put_right(buf, right, y, &clock, on(Slot::Text));
+    right = put_right(buf, right, y, &clock(), on(Slot::Text));
     let help: Option<(&str, &[(&str, &str)])> = match &app.popup {
         Some(Popup::Menu(_)) => {
             Some(("", &[("←→", "Menu"), ("↑↓", "Choose"), ("Enter", "Do it"), ("Esc", "Close")]))
@@ -525,12 +737,8 @@ fn status(buf: &mut Buffer, area: Rect, app: &mut App) {
         keys(buf, start, y, right.saturating_sub(2), does, Slot::Panel, theme);
         return;
     }
-    let words = match app.words() {
-        1 => "1 word".to_owned(),
-        n => format!("{n} words"),
-    };
-    let words = if buf.area.width >= 70 { format!("{words} · {}", size(app.size())) } else { words };
-    right = put_right(buf, right.saturating_sub(3), y, &words, on(Slot::Dim));
+    let counts = counts(app, area.width >= 70);
+    right = put_right(buf, right.saturating_sub(3), y, &counts, on(Slot::Dim));
 
     let room = |x: u16| right.saturating_sub(x + 2);
     let (class, title) = app.library.name_of(&app.doc.path);
@@ -540,9 +748,8 @@ fn status(buf: &mut Buffer, area: Rect, app: &mut App) {
         x = put(buf, x, y, room(x), " / ", on(Slot::Dim));
     }
     x = put(buf, x, y, room(x), &title, on(Slot::Bright));
-    let (state, slot) = if app.dirty() { ("editing", Slot::Amber) } else { ("saved", Slot::Green) };
-    let new = !app.dirty() && app.ed.text().is_empty();
-    put(buf, x + 2, y, room(x + 2), if new { "new" } else { state }, on(slot));
+    let (state, slot) = state(app);
+    put(buf, x + 2, y, room(x + 2), state, on(slot));
 }
 
 /// Draw a text field with its cursor, keeping the end in view, or `hint` while it is empty.
@@ -619,8 +826,10 @@ fn question(buf: &mut Buffer, area: Rect, ask: &Ask, app: &App) {
         height,
     };
     fill(buf, frame, on(Slot::Text));
-    border(buf, frame, on(Slot::Dim));
-    put(buf, frame.x + 2, frame.y, width - 4, &format!(" {} ", ask.title), on(Slot::BrightAmber));
+    let edge = on(Slot::Blue);
+    border(buf, frame, edge);
+    let title = [(ask.title.as_str(), Slot::BrightAmber)];
+    label(buf, frame.x + 1, frame.y, frame.right() - 2, &title, Slot::Panel, edge, theme);
     let (left, right) = (frame.x + 2, frame.right() - 2);
     for (y, line) in (frame.y + 1..).zip(&lines) {
         match line {
@@ -654,8 +863,10 @@ fn picker(buf: &mut Buffer, area: Rect, p: &Picker, theme: Theme) {
     };
     let on = |slot| theme.style(slot, Slot::Panel);
     fill(buf, frame, on(Slot::Text));
-    border(buf, frame, on(Slot::Dim));
-    put(buf, frame.x + 2, frame.y, width - 4, &format!(" {} ", p.title), on(Slot::BrightAmber));
+    let edge = on(Slot::Blue);
+    border(buf, frame, edge);
+    let title = [(p.title, Slot::BrightAmber)];
+    label(buf, frame.x + 1, frame.y, frame.right() - 2, &title, Slot::Panel, edge, theme);
 
     let (left, right) = (frame.x + 2, frame.right() - 2);
     let hint = match contents {
@@ -723,21 +934,6 @@ fn snippet(buf: &mut Buffer, x: u16, y: u16, width: u16, item: &Item, plain: Sty
     x = put(buf, x, y, end - x, &before[from..], plain);
     x = put(buf, x, y, end - x, hit, found);
     put(buf, x, y, end - x, after, plain);
-}
-
-fn border(buf: &mut Buffer, r: Rect, style: Style) {
-    let (right, bottom) = (r.right() - 1, r.bottom() - 1);
-    for x in r.x..=right {
-        buf[(x, r.y)].set_symbol("─").set_style(style);
-        buf[(x, bottom)].set_symbol("─").set_style(style);
-    }
-    for y in r.y..=bottom {
-        buf[(r.x, y)].set_symbol("│").set_style(style);
-        buf[(right, y)].set_symbol("│").set_style(style);
-    }
-    for (x, y, s) in [(r.x, r.y, "┌"), (right, r.y, "┐"), (r.x, bottom, "└"), (right, bottom, "┘")] {
-        buf[(x, y)].set_symbol(s).set_style(style);
-    }
 }
 
 /// A file size, such as "812 bytes" or "1.2 kB".

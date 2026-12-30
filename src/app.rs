@@ -2885,13 +2885,74 @@ mod tests {
         let mut d = desk(&[]);
         let mut shown = |battery| {
             d.app.battery.1 = battery;
-            d.draw().lines().last().unwrap().to_owned()
+            let screen = d.draw();
+            let line = |y: usize| screen.lines().nth(y).unwrap().to_owned();
+            (line(0), line(d.screen.backend().buffer().area.height as usize - 1))
         };
-        assert!(!shown(None).contains('%'));
-        let battery = Battery { percent: 83, charging: false, watts: Some(4.21) };
-        assert!(shown(Some(battery)).ends_with("   83% 4.2 W "));
-        let battery = Battery { percent: 9, charging: true, watts: None };
-        assert!(shown(Some(battery)).ends_with("   +9% "));
+        assert!(!shown(None).0.contains('%'));
+        let battery = || Some(Battery { percent: 83, charging: false, watts: Some(4.21) });
+        assert!(shown(battery()).0.ends_with("   83% ■■■■■■■■□□ 4.2 W "));
+        let charging = Battery { percent: 9, charging: true, watts: None };
+        assert!(shown(Some(charging)).0.ends_with("   +9% ■□□□□□□□□□ "));
+        let flat = Battery { percent: 1, charging: false, watts: None };
+        assert!(shown(Some(flat)).0.ends_with("   1% ■□□□□□□□□□ "));
+        // Small screens have no room for a meter, and then for boxes.
+        d.screen = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        d.app.battery.1 = battery();
+        assert!(d.draw().lines().next().unwrap().ends_with("Menus   83% 4.2 W "));
+        d.screen = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        assert!(d.draw().lines().last().unwrap().ends_with("   83% 4.2 W "));
+    }
+
+    #[test]
+    fn boxes_name_what_is_in_them() {
+        let mut d = desk(&[("bio/cells.md", "two words"), ("bio/water.md", "x")]);
+        d.keys("^ocells<Enter>");
+        let screen = d.draw();
+        let lines: Vec<_> = screen.lines().collect();
+        assert!(lines[1].starts_with("╭─┤ Notes ├─") && lines[1].contains("╮╭─┤ bio / cells ├─"), "{screen}");
+        assert!(lines[1].ends_with("─┤ saved ├─╮"), "{screen}");
+        assert!(lines[29].starts_with("╰─┤ Ctrl+B Choose here ├─"), "{screen}");
+        assert!(lines[29].contains("╯╰─┤ 2 words · 9 bytes ├─") && lines[29].ends_with(" ├─╯"), "{screen}");
+        // Messages cover the bottom edge, and the writing stays where it was.
+        let row = |screen: &str| screen.lines().position(|l| l.contains("two words"));
+        let before = row(&screen);
+        d.keys("^ ");
+        let marking = d.draw();
+        assert!(marking.lines().last().unwrap().contains("Use the arrows to select"), "{marking}");
+        assert!(before.is_some() && row(&marking) == before, "{marking}");
+        // Too small for boxes, or only wanting the writing.
+        d.keys("<Esc>");
+        d.screen = Terminal::new(TestBackend::new(69, 30)).unwrap();
+        assert!(!d.draw().contains('╭') && d.draw().contains("bio / cells  saved"), "{}", d.draw());
+        d.screen = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        d.keys("^e");
+        assert!(!d.draw().contains('╭'), "{}", d.draw());
+    }
+
+    #[test]
+    fn long_notes_have_a_scrollbar() {
+        let long = "line\n".repeat(200);
+        let mut d = desk(&[("long.md", &long), ("short.md", "line")]);
+        let bar = |d: &mut Desk| -> String {
+            let screen = d.draw();
+            screen.lines().skip(2).take(27).map(|l| l.chars().last().unwrap()).collect()
+        };
+        d.keys("^oshort<Enter>");
+        assert_eq!(bar(&mut d), "│".repeat(27));
+        d.keys("^olong<Enter>");
+        d.press(KeyCode::Home, KeyModifiers::CONTROL);
+        let top = bar(&mut d);
+        assert!(top.starts_with('█') && top.ends_with('│'), "{top}");
+        d.press(KeyCode::End, KeyModifiers::CONTROL);
+        let end = bar(&mut d);
+        assert!(end.starts_with('│') && end.ends_with('█'), "{end}");
+        // In between, it's at neither end.
+        for _ in 0..100 {
+            d.press(KeyCode::Up, KeyModifiers::NONE);
+        }
+        let middle = bar(&mut d);
+        assert!(middle.starts_with('│') && middle.ends_with('│') && middle.contains(['█', '▀', '▄']), "{middle}");
     }
 
     #[test]
@@ -2900,7 +2961,7 @@ mod tests {
         let mut d = desk(&[("some class with a long name/a very long title for a note indeed.md", &long)]);
         d.keys("^o<Enter>");
         d.app.battery.1 = Some(Battery { percent: 100, charging: false, watts: Some(12.3) });
-        for (w, h) in [(1, 1), (19, 3), (20, 4), (21, 5), (40, 8), (80, 11), (81, 25), (240, 67)] {
+        for (w, h) in [(1, 1), (19, 3), (20, 4), (21, 5), (40, 8), (80, 11), (70, 16), (81, 25), (240, 67)] {
             d.screen = Terminal::new(TestBackend::new(w, h)).unwrap();
             for keys in ["", "^b", "<Esc>", "^fdone", "<Esc>", "^gdone", "<Esc>", "<F1>", "<Right>",
                 "<Up>", "<Right>", "<Up>", "<Esc>", "^n", "zz", "<Enter>", "a title", "<Esc>", "^r", "<Esc>", "<F2>",
