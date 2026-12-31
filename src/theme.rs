@@ -91,11 +91,36 @@ pub enum Slot {
     Teal = 6,
     Text = 7,
     Dim = 8,
+    BrightRed = 9,
+    BrightGreen = 10,
     BrightAmber = 11,
     Blue = 12,
     Lilac = 13,
     BrightTeal = 14,
     Bright = 15,
+}
+
+const SLOTS: [Slot; 16] = [
+    Slot::Back, Slot::Red, Slot::Green, Slot::Amber, Slot::Select, Slot::Panel, Slot::Teal, Slot::Text,
+    Slot::Dim, Slot::BrightRed, Slot::BrightGreen, Slot::BrightAmber, Slot::Blue, Slot::Lilac, Slot::BrightTeal, Slot::Bright,
+];
+
+fn parts(color: u32) -> (u8, u8, u8) {
+    let [_, r, g, b] = color.to_be_bytes();
+    (r, g, b)
+}
+
+/// How easy it is to tell two colours apart, from 1 to 21. Text needs 4.5.
+pub fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+    let brightness = |(r, g, b): (u8, u8, u8)| {
+        let part = |c: u8| {
+            let c = f64::from(c) / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * part(r) + 0.7152 * part(g) + 0.0722 * part(b)
+    };
+    let (a, b) = (brightness(a), brightness(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 #[derive(Clone, Copy)]
@@ -106,7 +131,25 @@ pub struct Theme {
 }
 
 impl Theme {
-    fn color(self, slot: Slot) -> Color {
+    /// What a slot looks like.
+    pub fn rgb(self, slot: Slot) -> (u8, u8, u8) {
+        parts(THEMES[self.at].colors[slot as usize])
+    }
+
+    /// The slot that looks most like a colour. Not every slot can go `behind` writing.
+    pub fn nearest(self, (r, g, b): (u8, u8, u8), behind: bool) -> Slot {
+        let far = |slot: &Slot| {
+            let (r2, g2, b2) = self.rgb(*slot);
+            let gap = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
+            // Eyes notice red and blue more or less depending on how much red there is.
+            let red = (i32::from(r) + i32::from(r2)) / 2;
+            (512 + red) * gap(r, r2) + 1024 * gap(g, g2) + (767 - red) * gap(b, b2)
+        };
+        let slots = if behind { &SLOTS[..8] } else { &SLOTS };
+        *slots.iter().min_by_key(|s| far(s)).unwrap()
+    }
+
+    pub fn color(self, slot: Slot) -> Color {
         if self.console {
             Color::Indexed(slot as u8)
         } else {
@@ -130,18 +173,23 @@ impl Theme {
 mod tests {
     use super::*;
 
-    fn brightness(color: u32) -> f64 {
-        let part = |shift: u32| {
-            let c = f64::from(color >> shift & 0xff) / 255.0;
-            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0)
-    }
-
-    /// How easy it is to tell two colours apart, from 1 to 21. Text needs 4.5.
-    fn contrast(a: u32, b: u32) -> f64 {
-        let (a, b) = (brightness(a), brightness(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    #[test]
+    fn finds_the_nearest_colour() {
+        for (at, Palette { name, .. }) in THEMES.iter().enumerate() {
+            let theme = Theme { console: true, at };
+            for (i, slot) in SLOTS.into_iter().enumerate() {
+                assert_eq!(slot as usize, i);
+                let near = theme.nearest(theme.rgb(slot), false);
+                assert_eq!(theme.rgb(near), theme.rgb(slot), "{name}");
+                assert!((theme.nearest(theme.rgb(slot), true) as usize) < 8);
+            }
+        }
+        let slate = Theme { console: true, at: 0 };
+        assert_eq!(slate.nearest((0, 0, 0), true), Slot::Back);
+        assert_eq!(slate.nearest((255, 255, 255), false), Slot::Bright);
+        assert_eq!(slate.nearest((128, 128, 128), false), Slot::Dim);
+        assert_eq!(slate.nearest((250, 178, 131), false), Slot::BrightAmber);
+        assert_eq!(slate.nearest((255, 0, 0), true), Slot::Red);
     }
 
     #[test]
@@ -150,7 +198,7 @@ mod tests {
         let mut bad = Vec::new();
         for theme in THEMES {
             let mut check = |fg: Slot, bg: Slot, least: f64| {
-                let got = contrast(theme.colors[fg as usize], theme.colors[bg as usize]);
+                let got = contrast(parts(theme.colors[fg as usize]), parts(theme.colors[bg as usize]));
                 if got < least {
                     bad.push(format!("{}: {fg:?} on {bg:?} is {got:.2}, not {least}", theme.name));
                 }

@@ -4,12 +4,31 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[derive(Default)]
 pub struct Battery {
     pub percent: u8,
     /// Plugged in, whether or not it is full.
     pub charging: bool,
     /// What the whole laptop is using. Only known while running on the battery.
     pub watts: Option<f64>,
+    /// The same over the last few minutes, so that one busy moment doesn't change much.
+    pub usual_watts: Option<f64>,
+    /// The energy left in it, in watt-hours.
+    pub energy: Option<f64>,
+}
+
+impl Battery {
+    /// About how long it will last if things carry on like this, such as "2h 30m".
+    pub fn time_left(&self) -> Option<String> {
+        let minutes = self.energy? / self.usual_watts? * 60.0;
+        // Anything longer is a battery that isn't telling the truth.
+        if !(0.0..100.0 * 60.0).contains(&minutes) {
+            return None;
+        }
+        // It's only a guess, so don't make it look exact.
+        let minutes = if minutes < 60.0 { minutes as u32 } else { (minutes / 5.0).round() as u32 * 5 };
+        Some(if minutes < 60 { format!("{minutes}m") } else { format!("{}h {:02}m", minutes / 60, minutes % 60) })
+    }
 }
 
 fn read(path: PathBuf) -> Option<String> {
@@ -20,11 +39,12 @@ fn first_in(dir: &str, matches: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| matches(p))
 }
 
-pub fn battery() -> Option<Battery> {
-    battery_in("/sys/class/power_supply")
+/// Read the battery. `last` is what it said a minute ago.
+pub fn battery(last: Option<&Battery>) -> Option<Battery> {
+    battery_in("/sys/class/power_supply", last)
 }
 
-fn battery_in(supplies: &str) -> Option<Battery> {
+fn battery_in(supplies: &str, last: Option<&Battery>) -> Option<Battery> {
     let dir = first_in(supplies, |p| {
         // Wireless mice and the like are listed too, with the scope "Device".
         read(p.join("type")).is_some_and(|t| t == "Battery")
@@ -38,7 +58,14 @@ fn battery_in(supplies: &str) -> Option<Battery> {
         .or_else(|| Some(number("current_now")? * number("voltage_now")? / 1e12))
         .map(f64::abs)
         .filter(|w| !charging && *w > 0.0);
-    Some(Battery { percent: number("capacity")? as u8, charging, watts })
+    let usual_watts = watts.map(|now| match last.and_then(|b| b.usual_watts) {
+        Some(before) => 0.7 * before + 0.3 * now,
+        None => now,
+    });
+    let energy = number("energy_now")
+        .map(|e| e / 1e6)
+        .or_else(|| Some(number("charge_now")? * number("voltage_now")? / 1e12));
+    Some(Battery { percent: number("capacity")? as u8, charging, watts, usual_watts, energy })
 }
 
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
@@ -120,7 +147,7 @@ mod tests {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(path, format!("{text}\n")).unwrap();
             }
-            battery_in(dir.path().to_str().unwrap()).map(|b| (b.percent, b.charging, b.watts))
+            battery_in(dir.path().to_str().unwrap(), None).map(|b| (b.percent, b.charging, b.watts))
         };
         let base = [("BAT0/type", "Battery"), ("BAT0/capacity", "83"), ("BAT0/status", "Discharging")];
         let with = |more: Files| read_from(&[&base[..], more].concat());
@@ -136,6 +163,36 @@ mod tests {
         let mouse = [("m/type", "Battery"), ("m/scope", "Device"), ("m/capacity", "50"), ("AC/type", "Mains")];
         assert_eq!(read_from(&mouse), None);
         assert_eq!(read_from(&[]), None);
+    }
+
+    #[test]
+    fn how_long_the_battery_lasts() {
+        let dir = tempfile::tempdir().unwrap();
+        let bat = dir.path().join("BAT0");
+        fs::create_dir(&bat).unwrap();
+        let mut last = None;
+        let mut after = |files: &[(&str, &str)]| {
+            for (name, text) in files {
+                fs::write(bat.join(name), text).unwrap();
+            }
+            last = battery_in(dir.path().to_str().unwrap(), last.as_ref());
+            last.as_ref().unwrap().time_left()
+        };
+        // What the laptop nw is for really says.
+        let real = [("type", "Battery"), ("status", "Discharging"), ("capacity", "42"), ("energy_now", "15058000"), ("power_now", "6013000")];
+        assert_eq!(after(&real).unwrap(), "2h 30m");
+        // A busy minute counts, but not for everything.
+        assert_eq!(after(&[("power_now", "30000000")]).unwrap(), "1h 10m");
+        assert_eq!(after(&[("status", "Charging")]), None);
+        // Being plugged in starts it again.
+        assert_eq!(after(&[("status", "Discharging"), ("power_now", "20000000")]).unwrap(), "45m");
+        assert_eq!(after(&[("energy_now", "0")]).unwrap(), "0m");
+        fs::remove_file(bat.join("energy_now")).unwrap();
+        assert_eq!(after(&[]), None);
+        // Some count charge instead.
+        assert_eq!(after(&[("charge_now", "5000000"), ("voltage_now", "12000000")]).unwrap(), "3h 00m");
+        let odd = Battery { percent: 50, usual_watts: Some(0.001), energy: Some(40.0), ..Battery::default() };
+        assert_eq!(odd.time_left(), None);
     }
 
     #[test]

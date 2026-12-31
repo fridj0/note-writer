@@ -1,10 +1,12 @@
 //! Sets up the Linux text console: colours, font, cursor and screen blanking.
 //! In any other terminal this does nothing.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 
 use ratatui::crossterm::event::{Event, KeyCode, KeyModifiers};
 
@@ -127,7 +129,7 @@ pub fn with_held_keys(mut event: Event) -> Event {
         && matches!(
             key.code,
             KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
-                | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Delete | KeyCode::Backspace
+                | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Insert | KeyCode::Delete | KeyCode::Backspace
         )
     {
         key.modifiers |= held(shift_state());
@@ -147,6 +149,63 @@ fn shift_state() -> u8 {
     // SAFETY: TIOCLINUX reads one byte from `state`, and for this question writes one byte back.
     let result = unsafe { libc::ioctl(0, libc::TIOCLINUX, &raw mut state) };
     if result == 0 { state } else { 0 }
+}
+
+/// Something in nw's fonts that looks like `c`, which may well not be. Used for what other
+/// programs draw. Private characters are left out, because nw has its own uses for those.
+pub fn drawable(c: char) -> char {
+    static HAS: LazyLock<HashSet<char>> = LazyLock::new(|| characters(FONTS[0].1).collect());
+    if c.is_ascii() || HAS.contains(&c) && !('\u{e000}'..='\u{f8ff}').contains(&c) {
+        return c;
+    }
+    match c {
+        '\u{a0}' | '\u{2000}'..='\u{200f}' | '\u{202f}' | '\u{205f}' | '\u{2800}' | '\u{3000}' => ' ',
+        '‐' | '‑' | '‒' | '―' => '-',
+        '━' | '═' | '╌' | '╍' | '┄' | '┅' | '┈' | '┉' | '╴' | '╶' | '╸' | '╺' | '╼' | '╾' => '─',
+        '┃' | '║' | '╎' | '╏' | '┆' | '┇' | '┊' | '┋' | '╵' | '╷' | '╹' | '╻' | '╽' | '╿' | '⎸' | '⎹' => '│',
+        '┍'..='┏' | '╒'..='╔' => '┌',
+        '┑'..='┓' | '╕'..='╗' => '┐',
+        '┕'..='┗' | '╘'..='╚' | '⎿' => '└',
+        '┙'..='┛' | '╛'..='╝' => '┘',
+        '┝'..='┣' | '╞'..='╠' => '├',
+        '┥'..='┫' | '╡'..='╣' => '┤',
+        '┭'..='┳' | '╤'..='╦' => '┬',
+        '┵'..='┻' | '╧'..='╩' => '┴',
+        '┽'..='╋' | '╪'..='╬' => '┼',
+        '▁'..='▃' | '▖' | '▗' => '▄',
+        '▅'..='▇' | '▉' | '▊' | '▙' | '▛' | '▜' | '▟' | '▚' | '▞' => '█',
+        '▋' | '▍'..='▏' => '▌',
+        '▔' | '▘' | '▝' | '🬂' => '▀',
+        '▕' => '▐',
+        '●' | '⏺' | '◉' | '◆' | '◈' | '⬢' | '⬤' | '⚫' | '∙' => '•',
+        '○' | '◦' | '◯' | '◌' | '◇' => 'o',
+        '▪' | '◼' | '▣' | '▮' | '⏹' | '⬛' => '■',
+        '▫' | '◻' | '▢' | '▯' | '☐' => '□',
+        '☑' | '✔' | '✅' => '✓',
+        '✕' | '✖' | '✘' | '❌' => '✗',
+        '▶' | '▸' | '▹' | '⏵' | '❯' | '›' | '➤' => '►',
+        '▾' | '▿' | '⏷' => '▼',
+        '◀' | '◂' | '◄' | '❮' | '‹' => '<',
+        '▲' | '▴' | '△' | '⌃' => '^',
+        '➜' | '➔' | '⟶' | '⇢' => '→',
+        '⇡' => '↑',
+        '⇣' => '↓',
+        '↵' | '⏎' => '←',
+        '★' | '☆' | '✦' | '✧' | '✱' | '✲' | '✳' | '✶' | '✷' | '✸' | '✻' | '✽' | '✢' | '∗' => '*',
+        '⋯' => '…',
+        '⬝' | '⋅' | '･' => '·',
+        '⚠' => '!',
+        // Braille is mostly used for things that spin.
+        '\u{2801}'..='\u{28ff}' => '•',
+        _ => '�',
+    }
+}
+
+/// Every character a font has.
+fn characters(font: &'static [u8]) -> impl Iterator<Item = char> {
+    let word = |i: usize| u32::from_le_bytes(font[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
+    let table = &font[word(2) + word(4) * word(5)..];
+    table.split(|b| *b == 0xff).flat_map(|s| std::str::from_utf8(s).unwrap_or_default().chars())
 }
 
 fn print(s: &str) {
@@ -193,15 +252,29 @@ mod tests {
     }
 
     #[test]
+    fn draws_something_for_everything() {
+        let has: HashSet<char> = characters(FONTS[0].1).collect();
+        for (_, font) in FONTS {
+            assert!(has == characters(font).collect());
+        }
+        for c in ('\u{20}'..'\u{7f}').chain('\u{a0}'..='\u{ffff}').chain('\u{1f300}'..='\u{1faff}') {
+            let drawn = drawable(c);
+            assert!(has.contains(&drawn) && !('\u{e000}'..='\u{f8ff}').contains(&drawn), "{c} is drawn as {drawn}");
+        }
+        // Swapping any of these for something else would be a loss.
+        for c in "aé│─╭█▄░•✓→″²₂µπ".chars() {
+            assert_eq!(drawable(c), c);
+        }
+        let drawn: String = "┃━╔╗╹⠋❯▶●▣✔日\u{e0b0}".chars().map(drawable).collect();
+        assert_eq!(drawn, "│─┌┐│•►►•■✓��");
+    }
+
+    #[test]
     fn fonts_have_every_character_nw_draws() {
         for (size, font) in FONTS {
             let word = |i: usize| u32::from_le_bytes(font[i * 4..i * 4 + 4].try_into().unwrap());
             assert_eq!((word(0), word(4), word(6)), (0x864a_b572, 512, *size));
-            let table = &font[(word(2) + word(4) * word(5)) as usize..];
-            let chars: String = table
-                .split(|b| *b == 0xff)
-                .map(|s| std::str::from_utf8(s).unwrap())
-                .collect();
+            let chars: String = characters(font).collect();
             let ui = crate::ui::SYMBOLS.chars();
             // In answers, or easy to paste into a note.
             let more = "€£°±×÷½¼¾√∞≈≠≤≥πθλμσρωφΔΩ–—é".chars();

@@ -106,6 +106,20 @@ It knows about 50 constants by name, mostly from physics and chemistry: the gas,
 Stefan-Boltzmann and Rydberg constants, the electron, proton and muon mass, the Bohr radius, the
 speed of sound and so on. They're listed in `src/known.rs`.
 
+### Shell
+
+F12 opens a shell under your note, starting in your notes folder, and F12 again goes back to
+writing. It keeps running in the meantime. F11 gives it the whole screen, and `exit` closes it.
+
+- Every other key goes to the shell, even ones that `nw` uses, such as Ctrl+N.
+- Ctrl+PgUp and Ctrl+PgDn scroll through what was printed.
+- Shift+Insert pastes what you last copied in `nw`. You can't select what the shell printed yet.
+- If a program changes the note you have open, the new version shows up by itself.
+- Quitting `nw` closes the shell too, but it asks first if something is still running there.
+
+Full-screen programs work, such as `vim`, `htop` and [opencode](https://opencode.ai). On a screen
+that's too small for both, the shell and the note take turns.
+
 ### Other things
 
 To copy some text, choose Edit > Start selecting text, move with the arrows, and press Enter.
@@ -118,8 +132,11 @@ Ctrl+Backspace and Ctrl+Delete delete a word.
 
 View > Colours has 11 sets of colours, including a light one and green and amber screens.
 
-On battery, the top line shows the charge left and how many watts the whole laptop is
-using, updated once a minute. A `+` means it is plugged in.
+On battery, the top line shows the charge left, about how long that will last, and how many watts
+the whole laptop is using, updated once a minute. The time is based on the last few minutes, so it
+changes with what you do. A `+` means it is plugged in.
+
+F7 and F8 make the screen dimmer and brighter, and F5 turns Wi-Fi on or off.
 
 The box you are in has a brighter edge. Its edges say which note is open, whether it is
 saved, how long it is, and the time. Screens smaller than 70 by 16 characters leave the boxes out.
@@ -138,12 +155,12 @@ Do this once, with Wi-Fi on:
 1. Install the GitHub tool: `sudo pacman -S github-cli`.
 2. Run `gh auth login`. Choose GitHub.com, HTTPS, and yes to signing in to Git. It shows a
    code to type in on your phone or another computer.
-3. In `nw`, choose Backup > Sync with GitHub (F8), which saves a first version on the laptop.
+3. In `nw`, choose Backup > Sync with GitHub (F6), which saves a first version on the laptop.
 4. Run `gh repo create notes --private --source ~/notes --remote origin`, with your own folder in
    place of `~/notes` if you changed it.
 
-From then on F8 uploads your changes and brings in any from elsewhere. Without Wi-Fi it
-saves a version on the laptop, and the next F8 with Wi-Fi uploads it.
+From then on F6 uploads your changes and brings in any from elsewhere. Without Wi-Fi it
+saves a version on the laptop, and the next F6 with Wi-Fi uploads it.
 
 ## USB
 

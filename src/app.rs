@@ -12,7 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{Local, Timelike};
+use alacritty_terminal::event::Event as Told;
 use ratatui::crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::Rect;
 
 use crate::console::Console;
 use crate::editor::{Editor, LineKind, find_all};
@@ -24,11 +26,12 @@ use crate::library::{Corpus, Library, Note, fuzzy, split_date};
 use crate::md;
 use crate::script::{self, Kept, Script};
 use crate::settings::{self, DIGITS, Settings};
+use crate::shell::{Program, Shell};
 use crate::store::{Document, write_atomic};
 use crate::system::Battery;
 use crate::theme::{THEMES, Theme};
 use crate::view::View;
-use crate::{sync, system, usb};
+use crate::{sync, system, ui, usb};
 
 /// Save this long after typing stops.
 const SAVE_AFTER: Duration = Duration::from_secs(2);
@@ -36,6 +39,8 @@ const SAVE_AFTER: Duration = Duration::from_secs(2);
 const SAVE_EVERY: Duration = Duration::from_secs(30);
 /// Work out what's being typed this long after typing stops.
 const GLANCE_AFTER: Duration = Duration::from_millis(400);
+/// See whether something in the shell changed the open note this long after it prints anything.
+const LOOK_AFTER: Duration = Duration::from_secs(1);
 const MAX_HITS: usize = 200;
 /// How many recent notes the home screen lists.
 const RECENT: usize = 5;
@@ -46,6 +51,8 @@ pub enum Event {
     Job(Result<String, String>),
     /// What the line being typed comes to, if anything, and the revision and cursor it was for.
     Glance((u64, usize), Option<Answer>),
+    /// Something happened in the shell.
+    Shell(Told),
     /// The system asked us to stop.
     Stop,
 }
@@ -58,6 +65,9 @@ pub enum Command {
     Find,
     Sidebar,
     HideSidebar,
+    Shell,
+    WholeShell,
+    HideShell,
     TextOnly,
     Heading,
     Bold,
@@ -149,15 +159,18 @@ pub const MENUS: &[(&str, &[MenuItem])] = &[
         (Command::Theme, "Colours", ""),
         (Command::Bigger, "Bigger text", "F4"),
         (Command::Smaller, "Smaller text", "F3"),
+        (Command::Shell, "Go to the shell", "F12"),
+        (Command::WholeShell, "Shell on the whole screen or not", "F11"),
+        (Command::HideShell, "Hide the shell", ""),
     ]),
     ("Backup", &[
         (Command::Usb, "Copy notes to a USB stick", "F9"),
-        (Command::Sync, "Sync with GitHub", "F8"),
+        (Command::Sync, "Sync with GitHub", "F6"),
     ]),
     ("Laptop", &[
-        (Command::Brighter, "Brighter screen", "F6"),
-        (Command::Dimmer, "Dimmer screen", "F5"),
-        (Command::Wifi, "Turn Wi-Fi on or off", "F7"),
+        (Command::Brighter, "Brighter screen", "F8"),
+        (Command::Dimmer, "Dimmer screen", "F7"),
+        (Command::Wifi, "Turn Wi-Fi on or off", "F5"),
         (Command::Sleep, "Sleep", ""),
         (Command::PowerOff, "Shut down", ""),
     ]),
@@ -234,6 +247,8 @@ pub enum Question {
     Trash(PathBuf),
     RemoveClass(String),
     PowerOff,
+    /// Quit even though something is running in the shell.
+    Quit,
     /// Where to keep notes from now on.
     Folder,
     /// A sum, and its answer once worked out.
@@ -345,6 +360,20 @@ pub struct App {
     pub side_at: usize,
     pub open_classes: HashSet<String>,
     pub text_only: bool,
+    pub shell: Option<Shell>,
+    pub shell_shown: bool,
+    /// Keys go to the shell.
+    pub shell_focus: bool,
+    /// The shell gets the whole screen while it's in use, instead of part of it all the time.
+    pub shell_whole: bool,
+    /// What the program in the shell calls itself.
+    pub shell_title: String,
+    /// What to run instead of the user's own shell.
+    program: Option<Program>,
+    /// When to see whether something in the shell changed the open note.
+    look_at: Option<Instant>,
+    /// How big the screen was when it was last drawn.
+    pub screen: Rect,
     pub message: Option<Message>,
     sum: Option<Sum>,
     /// When to work out what's being typed.
@@ -462,6 +491,14 @@ impl App {
             side_focus: false,
             side_at: 0,
             text_only: false,
+            shell: None,
+            shell_shown: false,
+            shell_focus: false,
+            shell_whole: false,
+            shell_title: String::new(),
+            program: None,
+            look_at: None,
+            screen: Rect::default(),
             message: None,
             center: true,
             done: false,
@@ -481,7 +518,7 @@ impl App {
             busy: false,
             cursors: HashMap::new(),
             words: None,
-            battery: (Local::now().minute(), system::battery()),
+            battery: (Local::now().minute(), system::battery(None)),
             state_file,
             jobs,
         })
@@ -515,8 +552,13 @@ impl App {
         (self.ed.revision(), self.ed.cursor())
     }
 
+    /// Whether keys go to the note, unless something is open on top of it.
+    pub fn writing(&self) -> bool {
+        !self.home && !self.side_focus && !self.shell_focus
+    }
+
     fn offered(&self) -> Option<&Sum> {
-        self.sum.as_ref().filter(|s| s.at == self.here() && !self.home && !self.side_focus)
+        self.sum.as_ref().filter(|s| s.at == self.here() && self.writing())
     }
 
     /// The answer to the sum before the cursor, if it was just typed.
@@ -608,13 +650,14 @@ impl App {
             Duration::from_millis(60_050 - ms.min(60_000))
         });
         let glance = self.glance_at.filter(|_| !self.glancing).map(|d| d.saturating_duration_since(Instant::now()));
-        save.into_iter().chain(clock).chain(glance).min()
+        let look = self.look_at.map(|d| d.saturating_duration_since(Instant::now()));
+        save.into_iter().chain(clock).chain(glance).chain(look).min()
     }
 
     pub fn tick(&mut self) {
         let minute = Local::now().minute();
         if minute != self.battery.0 && !self.text_only {
-            self.battery = (minute, system::battery());
+            self.battery = (minute, system::battery(self.battery.1.as_ref()));
         }
         if self.save_due().is_some_and(|d| d <= Instant::now()) {
             self.save();
@@ -622,6 +665,10 @@ impl App {
         if !self.glancing && self.glance_at.is_some_and(|d| d <= Instant::now()) {
             self.glance_at = None;
             self.glance();
+        }
+        if self.look_at.is_some_and(|d| d <= Instant::now()) {
+            self.look_at = None;
+            self.reload();
         }
     }
 
@@ -842,8 +889,16 @@ impl App {
     /// Save everything and get ready to exit.
     fn quit(&mut self) {
         if self.save() || self.quit_anyway {
-            self.save_state();
-            self.done = true;
+            match self.running() {
+                Some(name) => {
+                    let text = format!("“{name}” is still running in the shell. Quit anyway?");
+                    self.ask(Question::Quit, "Quit", text, "Quit");
+                }
+                None => {
+                    self.save_state();
+                    self.done = true;
+                }
+            }
         } else {
             self.quit_anyway = true;
             if let Some(m) = &mut self.message {
@@ -852,13 +907,104 @@ impl App {
         }
     }
 
+    // --- the shell ---
+
+    /// The program running in the shell, if it isn't just waiting for a command.
+    fn running(&self) -> Option<String> {
+        self.shell.as_ref()?.busy()
+    }
+
+    fn go_to_shell(&mut self) {
+        // What's run there may well read the note.
+        self.save();
+        self.script = None;
+        self.text_only = false;
+        self.side_focus = false;
+        self.shell_shown = true;
+        self.shell_focus = true;
+        if self.shell.is_none() {
+            let (columns, rows) = ui::shell_size(self);
+            // The notes folder doesn't exist until there's a note in it.
+            let root = &self.library.root;
+            let folder = if root.is_dir() { root } else { &self.settings.home };
+            match Shell::start(self.program.clone(), folder.clone(), columns, rows, self.jobs.clone()) {
+                Ok(shell) => self.shell = Some(shell),
+                Err(e) => {
+                    self.hide_shell();
+                    self.complain(format!("Couldn't start a shell: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Go back to the note or the home screen, which may have changed in the meantime.
+    fn leave_shell(&mut self) {
+        self.shell_focus = false;
+        self.reload();
+        self.library.refresh();
+        self.side_at = self.side_at.min(self.side_rows().len().saturating_sub(1));
+    }
+
+    fn hide_shell(&mut self) {
+        self.shell_shown = false;
+        if self.shell_focus {
+            self.leave_shell();
+        }
+    }
+
+    fn told(&mut self, told: Told) {
+        match told {
+            Told::Exit => {
+                self.shell = None;
+                self.shell_title.clear();
+                self.hide_shell();
+            }
+            Told::Title(title) => self.shell_title = title,
+            Told::ResetTitle => self.shell_title.clear(),
+            Told::ClipboardStore(_, text) => {
+                self.ed.clipboard = text;
+                self.say("Copied. Ctrl+V pastes it in a note");
+            }
+            Told::Wakeup => {
+                self.look_at.get_or_insert_with(|| Instant::now() + LOOK_AFTER);
+            }
+            asked => {
+                if let Some(shell) = &self.shell {
+                    shell.answer(asked, self.theme);
+                }
+            }
+        }
+    }
+
+    /// Nearly every key belongs to whatever is running in the shell.
+    fn shell_key(&mut self, key: KeyEvent) {
+        match (key.code, key.modifiers) {
+            (KeyCode::F(12), KeyModifiers::NONE) => self.run(Command::Shell),
+            (KeyCode::F(11), KeyModifiers::NONE) => self.run(Command::WholeShell),
+            (code, held) => {
+                let Some(shell) = &self.shell else { return };
+                if code == KeyCode::Insert && held == KeyModifiers::SHIFT {
+                    shell.paste(&self.ed.clipboard);
+                } else {
+                    shell.key(key);
+                }
+            }
+        }
+    }
+
     // --- events ---
 
     pub fn handle(&mut self, event: Event) {
+        let writing = self.writing();
         match event {
             Event::Term(TermEvent::Key(key)) if key.kind != KeyEventKind::Release => self.key(key),
             Event::Term(TermEvent::Paste(text)) => match &mut self.popup {
-                None if !self.side_focus && !self.home => {
+                None if self.shell_focus => {
+                    if let Some(shell) = &self.shell {
+                        shell.paste(&text);
+                    }
+                }
+                None if writing => {
                     self.ed.insert_str(&text);
                     self.edited();
                 }
@@ -881,6 +1027,7 @@ impl App {
                 self.reload();
             }
             Event::Glance(at, answer) => self.glanced(at, answer),
+            Event::Shell(told) => self.told(told),
             Event::Stop => {
                 self.save();
                 self.save_state();
@@ -924,6 +1071,8 @@ impl App {
         }
         if self.popup.is_some() {
             self.popup_key(key);
+        } else if self.shell_focus {
+            self.shell_key(key);
         } else if let Some(command) = shortcut(key) {
             self.run(command);
         } else if self.home {
@@ -1027,8 +1176,9 @@ impl App {
                         if c == '=' {
                             // Only when it's typed: erasing back to it shouldn't do this again.
                             match self.typed_zero_over_zero() {
-                                Some(typed) => self.crash(Some(typed)),
-                                None => self.work_out_line(),
+                                // A joke isn't worth stopping what someone is running.
+                                Some(typed) if self.running().is_none() => self.crash(Some(typed)),
+                                _ => self.work_out_line(),
                             }
                         } else if answered && let Some(sum) = &mut self.sum {
                             sum.at = (self.ed.revision(), self.ed.cursor());
@@ -1114,7 +1264,7 @@ impl App {
                 self.ed.insert_str(&answer.after(&ask.input));
                 return self.edited();
             }
-            if known::zero_over_zero(&ask.input) {
+            if known::zero_over_zero(&ask.input) && self.running().is_none() {
                 self.crash(None);
             }
             match self.calc().work_out(&ask.input, self.ed.text()) {
@@ -1254,6 +1404,21 @@ impl App {
             Command::HideSidebar => {
                 self.sidebar = false;
                 self.side_focus = false;
+            }
+            Command::Shell if self.shell_focus => self.leave_shell(),
+            Command::Shell => self.go_to_shell(),
+            Command::WholeShell => {
+                self.shell_whole = !(self.shell_focus && self.shell_whole);
+                if !self.shell_focus {
+                    self.go_to_shell();
+                }
+            }
+            Command::HideShell => {
+                self.hide_shell();
+                self.say(match self.shell {
+                    Some(_) => "It carries on out of sight. F12 brings it back",
+                    None => "There's no shell open. F12 starts one",
+                });
             }
             Command::TextOnly => {
                 self.text_only = !self.text_only;
@@ -1586,6 +1751,10 @@ impl App {
                 self.library.refresh();
                 self.side_at = self.side_at.saturating_sub(1);
             }
+            Question::Quit => {
+                self.save_state();
+                self.done = true;
+            }
             Question::PowerOff => {
                 if self.save() {
                     self.save_state();
@@ -1895,7 +2064,7 @@ fn edit_line(text: &mut String, key: KeyEvent) -> bool {
 fn works_from_home(command: Command) -> bool {
     use Command::*;
     matches!(command, NewNote | OpenNote | SearchAll | NewClass | Theme | Digits | Order | GreyAnswers | Folder | Save | Sync | Usb | Smaller | Bigger
-        | Dimmer | Brighter | Wifi | Sleep | PowerOff | Menu | Home | Quit)
+        | Dimmer | Brighter | Wifi | Sleep | PowerOff | Shell | WholeShell | HideShell | Menu | Home | Quit)
 }
 
 fn shortcut(key: KeyEvent) -> Option<Command> {
@@ -1905,11 +2074,14 @@ fn shortcut(key: KeyEvent) -> Option<Command> {
         KeyCode::F(2) => Command::Home,
         KeyCode::F(3) => Command::Smaller,
         KeyCode::F(4) => Command::Bigger,
-        KeyCode::F(5) => Command::Dimmer,
-        KeyCode::F(6) => Command::Brighter,
-        KeyCode::F(7) => Command::Wifi,
-        KeyCode::F(8) => Command::Sync,
+        KeyCode::F(5) => Command::Wifi,
+        KeyCode::F(6) => Command::Sync,
+        // These two match the pictures on the laptop's keys.
+        KeyCode::F(7) => Command::Dimmer,
+        KeyCode::F(8) => Command::Brighter,
         KeyCode::F(9) => Command::Usb,
+        KeyCode::F(11) => Command::WholeShell,
+        KeyCode::F(12) => Command::Shell,
         KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
             ' ' | '@' => Command::Mark,
             'a' => Command::SelectAll,
@@ -1974,6 +2146,8 @@ mod tests {
         let app = App::new(root.clone(), None, dir.path().join("state"), settings, tx, None).unwrap();
         let screen = Terminal::new(TestBackend::new(110, 30)).unwrap();
         let mut desk = Desk { app, screen, root, jobs, _dir: dir };
+        // Tests shouldn't start whatever shell this machine has, with all its settings.
+        desk.run_in_shell("exec cat");
         desk.draw();
         desk
     }
@@ -2021,6 +2195,28 @@ mod tests {
                     self.press(KeyCode::Char(c), KeyModifiers::NONE);
                     rest = &rest[c.len_utf8()..];
                 }
+            }
+        }
+
+        fn run_in_shell(&mut self, script: &str) {
+            self.app.program = Some(("sh".into(), vec!["-c".into(), script.into()]));
+        }
+
+        /// Draw until the screen has `text` on it.
+        fn until(&mut self, text: &str) -> String {
+            self.wait_for(text, |_, screen| screen.contains(text))
+        }
+
+        fn wait_for(&mut self, what: &str, done: impl Fn(&App, &str) -> bool) -> String {
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                let screen = self.draw();
+                if done(&self.app, &screen) {
+                    return screen;
+                }
+                let left = end.saturating_duration_since(Instant::now());
+                let event = self.jobs.recv_timeout(left);
+                self.app.handle(event.unwrap_or_else(|_| panic!("never saw {what}:\n{screen}")));
             }
         }
 
@@ -2969,18 +3165,23 @@ mod tests {
             (line(0), line(d.screen.backend().buffer().area.height as usize - 1))
         };
         assert!(!shown(None).0.contains('%'));
-        let battery = || Some(Battery { percent: 83, charging: false, watts: Some(4.21) });
-        assert!(shown(battery()).0.ends_with("   83% ■■■■■■■■□□ 4.2 W "));
-        let charging = Battery { percent: 9, charging: true, watts: None };
+        let battery = || Some(Battery { percent: 83, watts: Some(4.21), usual_watts: Some(4.21), energy: Some(10.5), ..Battery::default() });
+        assert!(shown(battery()).0.ends_with("   83% 2h 30m ■■■■■■■■□□ 4.2 W "));
+        let charging = Battery { percent: 9, charging: true, energy: Some(3.0), ..Battery::default() };
         assert!(shown(Some(charging)).0.ends_with("   +9% ■□□□□□□□□□ "));
-        let flat = Battery { percent: 1, charging: false, watts: None };
+        let flat = Battery { percent: 1, ..Battery::default() };
         assert!(shown(Some(flat)).0.ends_with("   1% ■□□□□□□□□□ "));
         // Small screens have no room for a meter, and then for boxes.
         d.screen = Terminal::new(TestBackend::new(80, 24)).unwrap();
         d.app.battery.1 = battery();
-        assert!(d.draw().lines().next().unwrap().ends_with("Menus   83% 4.2 W "));
+        assert!(d.draw().lines().next().unwrap().ends_with("Menus   83% 2h 30m 4.2 W "));
         d.screen = Terminal::new(TestBackend::new(60, 12)).unwrap();
-        assert!(d.draw().lines().last().unwrap().ends_with("   83% 4.2 W "));
+        assert!(d.draw().lines().last().unwrap().ends_with("   83% 2h 30m 4.2 W "));
+        // Every menu can still be seen beside it.
+        d.screen = Terminal::new(TestBackend::new(70, 24)).unwrap();
+        let screen = d.draw();
+        let line = screen.lines().next().unwrap();
+        assert!(line.contains(" Laptop ") && line.ends_with("   83% 2h 30m 4.2 W "), "{line}");
     }
 
     #[test]
@@ -3039,17 +3240,190 @@ mod tests {
         let long = "# Title\n\n- [x] done and dusted\n> quote 漢字 e\u{301} 👩‍🔬\n---\n```\ncode\n```\n".repeat(20);
         let mut d = desk(&[("some class with a long name/a very long title for a note indeed.md", &long)]);
         d.keys("^o<Enter>");
-        d.app.battery.1 = Some(Battery { percent: 100, charging: false, watts: Some(12.3) });
+        d.app.battery.1 = Some(Battery { percent: 100, watts: Some(12.3), usual_watts: Some(1.0), energy: Some(60.0), ..Battery::default() });
         for (w, h) in [(1, 1), (19, 3), (20, 4), (21, 5), (40, 8), (80, 11), (70, 16), (81, 25), (240, 67)] {
             d.screen = Terminal::new(TestBackend::new(w, h)).unwrap();
             for keys in ["", "^b", "<Esc>", "^fdone", "<Esc>", "^gdone", "<Esc>", "<F1>", "<Right>",
                 "<Up>", "<Right>", "<Up>", "<Esc>", "^n", "zz", "<Enter>", "a title", "<Esc>", "^r", "<Esc>", "<F2>",
                 "<Down>", "<End>", "<F1>", "<Esc>", "<Home>", "<Enter>", "^e", "<F1>", "<Esc>", "^d", "^e", "^ ",
-                "<Up>", "<Esc>", "<End>", "x"] {
+                "<Up>", "<Esc>", "<End>", "x", "<F12>", "漢字", "<Enter>", "<F11>", "<F12>", "<F12>", "<F11>", "<F12>",
+                "<F2>", "<F12>", "<F11>", "<F11>", "<F12>", "<Down>", "<Enter>"] {
                 d.keys(keys);
                 d.draw();
             }
         }
+    }
+
+    #[test]
+    fn a_shell_under_the_note() {
+        let mut d = desk(&[("n.md", "some words")]);
+        d.run_in_shell("cat n.md; stty size; while read -r line; do echo \"got $line\"; done; printf bye");
+        d.keys("^on<Enter><End>!");
+        assert!(d.app.dirty());
+        d.keys("<F12>");
+        // It starts in the notes folder, with what was just typed already saved.
+        let screen = d.until("9 76");
+        assert_eq!(screen.matches("some words!").count(), 2, "{screen}");
+        let lines: Vec<_> = screen.lines().collect();
+        assert!(lines[0].contains(" F12  Back to writing"), "{screen}");
+        assert!(lines[19].starts_with('│') && lines[19].contains("╭─┤ Shell ├─"), "{screen}");
+        assert!(lines[29].contains("╰─┤ F12 Back  F11 Whole screen  Ctrl+PgUp Scroll ├─"), "{screen}");
+        // Keys that mean something to nw go to the shell all the same.
+        d.keys("hi *there*<Enter>^a^n<F2><Esc>");
+        d.until("got hi *there*");
+        assert!(d.app.popup.is_none() && !d.app.home && d.app.ed.text() == "some words!");
+        d.keys("^u<F12> more");
+        assert_eq!(d.app.ed.text(), "some words! more");
+        assert!(d.draw().contains("F12 Go to the shell"));
+        // It's all still there on coming back, until it ends.
+        d.keys("<F12>^d");
+        d.wait_for("the end", |app, screen| app.shell.is_none() && !screen.contains("Shell"));
+        d.keys("?");
+        assert_eq!(d.app.ed.text(), "some words! more?");
+    }
+
+    #[test]
+    fn a_shell_on_the_whole_screen() {
+        let mut d = home_desk(&[("n.md", "words")]);
+        d.run_in_shell("while :; do stty size; read -r line; done");
+        // From the home screen, which has no sidebar beside it.
+        d.keys("<F12>");
+        assert!(d.until("9 108").contains("Your notes are kept in"));
+        d.keys("<F11><Enter>");
+        assert!(!d.until("27 108").contains("Your notes are kept in"));
+        // Then it takes turns with the note.
+        d.keys("<F12>");
+        assert!(d.app.home && d.draw().contains("Your notes are kept in") && !d.draw().contains("27 108"));
+        d.keys("^on<Enter>");
+        assert!(!d.draw().contains("Shell"));
+        d.keys("<F12>");
+        assert!(d.draw().contains("27 108") && !d.draw().contains("Notes"));
+        d.keys("<F11>");
+        assert!(d.draw().contains("words"));
+        // So does a screen that's too small for both, even one without boxes.
+        d.screen = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        d.draw();
+        d.keys("<Enter>");
+        assert!(d.until("10 60").contains("F12  Back"));
+        d.keys("<F12>");
+        assert!(d.draw().contains("words") && !d.draw().contains("10 60"));
+        // Hiding it doesn't stop it.
+        d.screen = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        assert!(d.draw().contains("10 60"));
+        d.app.run(Command::HideShell);
+        assert!(!d.draw().contains("10 60") && d.draw().contains("F12 brings it back"));
+        d.keys("<F12>");
+        assert!(d.draw().contains("10 60"));
+        // Only wanting the writing hides it too.
+        d.keys("<F12>^e");
+        assert!(!d.draw().contains("10 60"));
+        d.keys("<F12>");
+        assert!(d.draw().contains("10 60") && !d.app.text_only);
+    }
+
+    #[test]
+    fn programs_in_the_shell_can_change_the_note() {
+        let mut d = desk(&[("n.md", "before")]);
+        d.run_in_shell("read -r x; echo after > n.md; echo new > other.md; echo done; read -r x");
+        d.keys("^on<Enter><F12><Enter>");
+        d.wait_for("done", |app, screen| screen.contains("done") && app.look_at.is_some());
+        // It shows up by itself soon after, without waiting for a key.
+        assert!(d.app.sleep_for().unwrap() <= LOOK_AFTER);
+        thread::sleep(LOOK_AFTER);
+        d.app.tick();
+        assert_eq!((d.app.ed.text(), d.app.look_at), ("after\n", None));
+        fs::write(d.root.join("n.md"), "again").unwrap();
+        d.keys("<F12>");
+        assert_eq!(d.app.ed.text(), "again");
+        assert!(d.draw().contains("other"));
+    }
+
+    #[test]
+    fn quitting_asks_about_what_is_running() {
+        let mut d = desk(&[("n.md", "")]);
+        d.app.program = Some(("bash".into(), ["--norc", "--noprofile", "-i"].map(String::from).to_vec()));
+        d.keys("^on<Enter><F12>PS1='ready> '<Enter>");
+        d.until("\nready> ".trim_start());
+        // One that's only waiting can go.
+        d.wait_for("a prompt", |app, _| app.running().is_none());
+        d.keys("sleep 1234<Enter>");
+        let end = Instant::now() + Duration::from_secs(20);
+        while d.app.running().as_deref() != Some("sleep") {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(10));
+        }
+        d.keys("<F12>^q");
+        assert!(d.draw().contains("“sleep” is still running in the shell. Quit anyway?") && !d.app.done);
+        d.keys("<Esc>");
+        // Nor does the 0/0 joke stop it.
+        d.keys("0/0=");
+        assert!(!d.app.done && d.app.ed.text() == "0/0=" && d.draw().contains("divide by zero"), "{}", d.draw());
+        d.keys("^k0/0<Enter>");
+        assert!(!d.app.done);
+        d.keys("<Esc>^q<Enter>");
+        assert!(d.app.done && !d.app.crashed);
+        assert_eq!(d.read("n.md"), "0/0=");
+
+        let mut d = desk(&[]);
+        d.app.program = Some(("bash".into(), ["--norc", "--noprofile", "-i"].map(String::from).to_vec()));
+        d.keys("<F12>");
+        d.until("$ ");
+        d.keys("<F12>^q");
+        assert!(d.app.done);
+    }
+
+    #[test]
+    fn a_shell_that_cannot_start() {
+        let mut d = desk(&[]);
+        d.app.program = Some(("/no/such/shell".into(), Vec::new()));
+        d.keys("<F12>");
+        assert!(d.draw().contains("Couldn't start a shell") && d.app.writing() && !d.app.shell_shown);
+        d.keys("fine");
+        assert_eq!(d.app.ed.text(), "fine");
+    }
+
+    #[test]
+    fn looking_back_through_the_shell() {
+        let mut d = desk(&[]);
+        d.run_in_shell("for i in $(seq 100 199); do echo \"line $i\"; done; read -r x; printf '\\033[?1049hfull'; read -r x");
+        d.keys("<F12>");
+        assert!(!d.until("line 199").contains("line 150"));
+        for _ in 0..5 {
+            d.press(KeyCode::PageUp, KeyModifiers::CONTROL);
+        }
+        let screen = d.draw();
+        assert!(screen.contains("line 150") && screen.contains("┤ ↑ 45 lines back ├"), "{screen}");
+        d.press(KeyCode::PageDown, KeyModifiers::CONTROL);
+        assert!(d.draw().contains("36 lines back"));
+        // Typing goes back to the end.
+        d.keys("x");
+        assert!(d.draw().contains("line 199") && !d.draw().contains("lines back"));
+        d.keys("<Enter>");
+        d.until("full");
+        d.press(KeyCode::PageUp, KeyModifiers::CONTROL);
+        assert!(d.draw().contains("full") && !d.draw().contains("lines back"));
+    }
+
+    #[test]
+    fn the_shell_answers_and_copies() {
+        let mut d = desk(&[]);
+        let back = d.app.theme.rgb(crate::theme::Slot::Back);
+        // What's the background colour, where is the cursor, and copy "hello".
+        d.run_in_shell(concat!(
+            "stty raw -echo; printf '\\033]2;A title\\007\\033]52;c;aGVsbG8=\\007\\033]11;?\\007'; ",
+            "head -c 24 | tr -d '\\033\\007'; printf '\\033[6n'; head -c 7 | tr -d '\\033'; ",
+            "printf '\\033[?2004h ok'; head -c 17 | tr '\\033' '!'; stty -raw; read -r x",
+        ));
+        d.keys("<F12>");
+        let screen = d.until("ok");
+        let twice = |n: u8| format!("{n:02x}{n:02x}");
+        let color = format!("]11;rgb:{}/{}/{}", twice(back.0), twice(back.1), twice(back.2));
+        assert!(screen.contains(&format!("{color}[1;23R ok")), "{screen}");
+        assert!(screen.contains("┤ Shell / A title ├"), "{screen}");
+        assert_eq!(d.app.ed.clipboard, "hello");
+        // What was copied can be pasted back, marked as pasted because it asked for that.
+        d.press(KeyCode::Insert, KeyModifiers::SHIFT);
+        d.until("![200~hello![201~");
     }
 
     /// Hammer the whole app with random keys: it must not panic, and what is on disk
@@ -3075,7 +3449,7 @@ mod tests {
         let plain = [
             KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right, KeyCode::Home, KeyCode::End,
             KeyCode::PageUp, KeyCode::PageDown, KeyCode::Enter, KeyCode::Esc, KeyCode::Tab, KeyCode::BackTab,
-            KeyCode::Backspace, KeyCode::Delete, KeyCode::F(1), KeyCode::F(2),
+            KeyCode::Backspace, KeyCode::Delete, KeyCode::F(1), KeyCode::F(2), KeyCode::F(11), KeyCode::F(12),
         ];
         for i in 0..3000 {
             let (code, mods) = match next(10) {
@@ -3102,6 +3476,10 @@ mod tests {
                 d.app.popup = None;
             }
             d.press(code, mods);
+            while let Ok(event) = d.jobs.try_recv() {
+                d.app.handle(event);
+            }
+            // Anything the shell is asked to do has to leave the note alone.
             if i % 50 == 0 {
                 assert!(d.app.save());
                 if d.app.doc.path.exists() {

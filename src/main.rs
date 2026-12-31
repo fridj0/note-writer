@@ -12,6 +12,7 @@ mod library;
 mod md;
 mod script;
 mod settings;
+mod shell;
 mod store;
 mod sync;
 mod system;
@@ -28,6 +29,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste};
 use ratatui::crossterm::execute;
@@ -37,6 +39,9 @@ use signal_hook::iterator::Signals;
 use app::{App, Event, State};
 use console::Console;
 use settings::{Settings, notes_folder};
+
+/// The shortest time between drawing one lot of output from the shell and the next.
+const FRAME: Duration = Duration::from_millis(33);
 
 const HELP: &str = "\
 nw - a small note writer
@@ -124,25 +129,39 @@ fn run(
     inbox: mpsc::Receiver<Event>,
 ) -> Result<(), String> {
     listen(events, app.theme.console).map_err(|e| e.to_string())?;
+    let mut typed = false;
     while !app.done {
         if std::mem::take(&mut app.repaint) {
             // The console only shows new colours on what's drawn after they change.
             terminal.clear().map_err(|e| e.to_string())?;
         }
         terminal.draw(|frame| ui::draw(frame, app)).map_err(|e| e.to_string())?;
-        // Nothing runs until a key is pressed, a save is due, or the clock changes.
+        let drawn = Instant::now();
+        // Nothing runs until a key is pressed, a save is due, the clock changes, or the shell
+        // prints something.
         let first = match app.sleep_for() {
             Some(wait) => inbox.recv_timeout(wait),
             None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
-        match first {
-            Ok(event) => app.handle(event),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => app.handle(Event::Stop),
-        }
-        // Take everything that is waiting before drawing once.
-        while !app.done && let Ok(event) = inbox.try_recv() {
+        let mut next = match first {
+            Err(RecvTimeoutError::Disconnected) => Some(Event::Stop),
+            first => first.ok(),
+        };
+        // Take everything that is waiting before drawing once. Programs in the shell can print
+        // far faster than anyone reads, so wait for more of that, but show what a key did at once.
+        let mut soon = next.is_none();
+        while !app.done && let Some(event) = next {
+            soon |= match event {
+                Event::Shell(_) => std::mem::take(&mut typed),
+                Event::Term(_) => {
+                    typed = true;
+                    true
+                }
+                _ => true,
+            };
             app.handle(event);
+            let wait = if soon { Duration::ZERO } else { FRAME.saturating_sub(drawn.elapsed()) };
+            next = inbox.recv_timeout(wait).ok();
         }
         app.tick();
     }

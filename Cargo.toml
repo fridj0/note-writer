@@ -7,6 +7,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
+alacritty_terminal = { version = "0.26.0", default-features = false }
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 libc = "0.2.192"
 ratatui = "0.30.2"

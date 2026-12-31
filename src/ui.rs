@@ -23,19 +23,28 @@ const COLUMN: u16 = 72;
 const SIDEBAR: u16 = 30;
 /// The smallest screen that has room for boxes around things.
 const BOXES_FROM: (u16, u16) = (70, 16);
+/// The smallest space that a note and the shell can share. In less, they take turns.
+const SHARED_FROM: (u16, u16) = (56, 18);
 /// Characters drawn by nw itself, which the console fonts must have.
 #[cfg(test)]
 pub const SYMBOLS: &str = "•│✓─►▼…“”╭╮╰╯├┤█▀▄■□·←→↑↓";
 
-pub fn draw(frame: &mut Frame, app: &mut App) {
-    let area = frame.area();
-    let buf = frame.buffer_mut();
-    let theme = app.theme;
-    fill(buf, area, theme.style(Slot::Text, Slot::Back));
-    if area.width < 20 || area.height < 4 {
-        return;
-    }
+/// Where everything goes.
+struct Layout {
+    boxed: bool,
+    menus: bool,
+    bar: Option<Rect>,
+    side: Option<Rect>,
+    /// The note or the home screen.
+    main: Option<Rect>,
+    shell: Option<Rect>,
+}
 
+/// Work out where everything goes, or nothing if the screen is too small for any of it.
+fn layout(area: Rect, app: &App) -> Option<Layout> {
+    if area.width < 20 || area.height < 4 {
+        return None;
+    }
     let mut body = area;
     let boxed = !app.text_only && area.width >= BOXES_FROM.0 && area.height >= BOXES_FROM.1;
     // Messages still need somewhere to appear when the bars are hidden.
@@ -53,38 +62,76 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if bar_needed && !boxed {
         body.height -= 1;
     }
-    let bar = Rect { y: area.bottom() - 1, height: 1, ..area };
-    let menus_shown = !app.text_only && area.height >= 8;
-    if menus_shown {
+    let bar = bar_needed.then_some(Rect { y: area.bottom() - 1, height: 1, ..area });
+    let menus = !app.text_only && area.height >= 8;
+    if menus {
         body.y += 1;
         body.height -= 1;
     }
 
-    if app.home {
-        if boxed {
-            body = home_box(buf, body, app);
+    let mut main = body;
+    let mut side = None;
+    let roomy = area.width >= SIDEBAR + 50;
+    if !app.home && app.sidebar && !app.text_only && (roomy || app.side_focus) {
+        // The edges of its box take up two columns.
+        let width = if boxed { SIDEBAR + 2 } else { SIDEBAR };
+        let side = side.insert(Rect { width: width.min(area.width / 2), ..body });
+        main.x += side.width;
+        main.width -= side.width;
+    }
+    let mut shell = None;
+    if app.shell_shown && !app.text_only {
+        if boxed && !app.shell_whole && main.width >= SHARED_FROM.0 && main.height >= SHARED_FROM.1 {
+            let height = main.height * 2 / 5;
+            main.height -= height;
+            shell = Some(Rect { y: main.bottom(), height, ..main });
+        } else if app.shell_focus {
+            return Some(Layout { boxed, menus, bar, side: None, main: None, shell: Some(body) });
         }
-        home(buf, body, app);
-    } else {
-        let roomy = area.width >= SIDEBAR + 50;
-        if app.sidebar && !app.text_only && (roomy || app.side_focus) {
-            // The edges of its box take up two columns.
-            let width = if boxed { SIDEBAR + 2 } else { SIDEBAR };
-            let side = Rect { width: width.min(area.width / 2), ..body };
-            sidebar(buf, side, app, boxed);
-            body.x += side.width;
-            body.width -= side.width;
+    }
+    Some(Layout { boxed, menus, bar, side, main: Some(main), shell })
+}
+
+/// How many columns and rows the shell has.
+pub fn shell_size(app: &App) -> (u16, u16) {
+    match layout(app.screen, app) {
+        Some(Layout { shell: Some(r), boxed: true, .. }) => (r.width - 2, r.height - 2),
+        Some(Layout { shell: Some(r), .. }) => (r.width, r.height),
+        _ => (80, 24),
+    }
+}
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    let buf = frame.buffer_mut();
+    let theme = app.theme;
+    fill(buf, area, theme.style(Slot::Text, Slot::Back));
+    app.screen = area;
+    let Some(Layout { boxed, menus: menus_shown, bar, side, main, shell }) = layout(area, app) else { return };
+
+    if let Some(side) = side {
+        sidebar(buf, side, app, boxed);
+    }
+    match main {
+        Some(main) if app.home => {
+            let inner = if boxed { home_box(buf, main, app) } else { main };
+            home(buf, inner, app);
         }
-        if boxed {
-            let inner = note_box(buf, body, app);
+        Some(main) if boxed => {
+            let inner = note_box(buf, main, app);
             let shown = text(buf, inner, app, 0);
             let edge = Rect { x: inner.right(), width: 1, ..inner };
             scrollbar(buf, edge, shown, app.ed.text().len(), theme);
-        } else {
-            text(buf, body, app, u16::from(body.height > 10));
         }
+        Some(main) => {
+            text(buf, main, app, u16::from(main.height > 10));
+        }
+        None => {}
     }
-    if bar_needed {
+    if let Some(area) = shell {
+        shell_box(buf, area, app, boxed);
+    }
+    if let Some(bar) = bar {
         status(buf, bar, app, boxed);
     }
     if menus_shown || matches!(app.popup, Some(Popup::Menu(_))) {
@@ -250,7 +297,12 @@ fn menus(buf: &mut Buffer, area: Rect, app: &App, boxed: bool) {
     if let Some(menu) = open {
         dropdown(buf, area, under, menu, theme);
     } else if app.popup.is_none() {
-        let hint = [("Esc", if app.side_focus && !app.home { "Back to writing" } else { "Menus" })];
+        let hint = [match () {
+            _ if app.shell_focus && app.home => ("F12", "Back"),
+            _ if app.shell_focus => ("F12", "Back to writing"),
+            _ if app.side_focus && !app.home => ("Esc", "Back to writing"),
+            _ => ("Esc", "Menus"),
+        }];
         let start = right.saturating_sub(keys_width(&hint));
         if start > x {
             keys(buf, start, y, right, &hint, back, theme);
@@ -281,6 +333,9 @@ fn battery(buf: &mut Buffer, right: u16, y: u16, b: &Battery, meter: bool, back:
             put(buf, start + i, y, 1, symbol, on(slot));
         }
         right = start.saturating_sub(1);
+    }
+    if let Some(time) = b.time_left() {
+        right = put_right(buf, right, y, &time, on(Slot::Dim)).saturating_sub(1);
     }
     let sign = if b.charging { "+" } else { "" };
     put_right(buf, right, y, &format!("{sign}{}%", b.percent), on(if low { Slot::Red } else { Slot::Text }))
@@ -313,7 +368,7 @@ fn dropdown(buf: &mut Buffer, area: Rect, x: u16, menu: &Menu, theme: Theme) {
 /// Draw the box around the home screen, and return the space inside it.
 fn home_box(buf: &mut Buffer, area: Rect, app: &App) -> Rect {
     let theme = app.theme;
-    let edge = edge(app.popup.is_none(), theme);
+    let edge = edge(app.popup.is_none() && !app.shell_focus, theme);
     let inner = border(buf, area, edge);
     let (left, right, bottom) = (area.x + 1, area.right() - 2, area.bottom() - 1);
     label(buf, left, area.y, right, &[("Home", Slot::BrightAmber)], Slot::Back, edge, theme);
@@ -388,7 +443,7 @@ fn home(buf: &mut Buffer, area: Rect, app: &App) {
 /// Returns the space inside it.
 fn note_box(buf: &mut Buffer, area: Rect, app: &mut App) -> Rect {
     let theme = app.theme;
-    let edge = edge(app.popup.is_none() && !app.side_focus, theme);
+    let edge = edge(app.popup.is_none() && app.writing(), theme);
     let inner = border(buf, area, edge);
     let (left, right, bottom) = (area.x + 1, area.right() - 2, area.bottom() - 1);
 
@@ -523,7 +578,7 @@ fn text(buf: &mut Buffer, area: Rect, app: &mut App, top: u16) -> Range<usize> {
         let hint = "Start typing. Press Esc to open the menus.";
         put(buf, inner.x + 2, inner.y, inner.width.saturating_sub(2), hint, theme.style(Slot::Dim, Slot::Back));
     }
-    if !app.side_focus
+    if app.writing()
         && app.popup.is_none()
         && let Some((row, col)) = app.view.cursor_cell(&app.ed)
     {
@@ -561,6 +616,48 @@ fn tag_style(theme: Theme, tag: Tag) -> Style {
         Tag::Ticked => plain(Slot::Green),
         Tag::Link => plain(Slot::Blue),
     }
+}
+
+// --- the shell ---
+
+/// Draw the shell, with a box around it unless the screen is too small.
+fn shell_box(buf: &mut Buffer, area: Rect, app: &mut App, boxed: bool) {
+    let theme = app.theme;
+    let focused = app.shell_focus && app.popup.is_none();
+    let edge = edge(focused, theme);
+    let inner = if boxed { border(buf, area, edge) } else { area };
+    let Some(shell) = &mut app.shell else { return };
+    shell.resize(inner.width, inner.height);
+    let above = shell.draw(theme, focused, |x, y, symbol, style| {
+        if x < inner.width && y < inner.height {
+            let cell = &mut buf[(inner.x + x, inner.y + y)];
+            if !symbol.is_empty() {
+                cell.set_symbol(symbol);
+            }
+            cell.set_style(style);
+        }
+    });
+    if !boxed {
+        return;
+    }
+
+    let (left, right, bottom) = (area.x + 1, area.right() - 2, area.bottom() - 1);
+    let name = [("Shell", Slot::BrightAmber), (" / ", Slot::Dim), (app.shell_title.as_str(), Slot::Text)];
+    let name = if app.shell_title.is_empty() { &name[..1] } else { &name[..] };
+    label(buf, left, area.y, right, name, Slot::Back, edge, theme);
+    let mut end = right;
+    if above > 0 {
+        let above = format!("↑ {above} lines back");
+        end = label_right(buf, right, bottom, &[(&above, Slot::Amber)], Slot::Back, edge, theme);
+    }
+    let size = if app.shell_whole { " Smaller  " } else { " Whole screen  " };
+    let keys = [
+        ("F12", Slot::Bright), (" Back  ", Slot::Dim), ("F11", Slot::Bright), (size, Slot::Dim),
+        ("Ctrl+PgUp", Slot::Bright), (" Scroll", Slot::Dim),
+    ];
+    let elsewhere = [("F12", Slot::Bright), (" Go to the shell", Slot::Dim)];
+    let keys = if app.shell_focus { &keys[..] } else { &elsewhere[..] };
+    label(buf, left, bottom, end.saturating_sub(2), keys, Slot::Back, edge, theme);
 }
 
 // --- the sidebar ---
@@ -646,7 +743,7 @@ fn bar_has_news(app: &App) -> bool {
         Some(Popup::Pick(_)) => return app.message.is_some(),
         None => {}
     }
-    app.message.is_some() || !app.home && (app.sum().is_some() || app.script.is_some() || app.ed.marking())
+    app.message.is_some() || !app.home && !app.shell_focus && (app.sum().is_some() || app.script.is_some() || app.ed.marking())
 }
 
 fn clock() -> String {
@@ -727,6 +824,7 @@ fn status(buf: &mut Buffer, area: Rect, app: &mut App, boxed: bool) {
         }
         // The box that is open shows its own keys.
         Some(_) if app.home => Some(("", &[])),
+        None if app.shell_focus => Some(("Shell", &[("F12", "Back"), ("F11", "Whole screen or not")])),
         _ if app.home => Some(("", &[("↑↓", "Choose"), ("Enter", "Open")])),
         _ if app.script == Some(Script::Super) => Some(("Typing superscript", &[("Space", "End it")])),
         _ if app.script == Some(Script::Sub) => Some(("Typing subscript", &[("Space", "End it")])),
