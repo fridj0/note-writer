@@ -22,7 +22,7 @@ use crate::known;
 use crate::letters;
 use crate::library::{Corpus, Library, Note, fuzzy, split_date};
 use crate::md;
-use crate::script::Script;
+use crate::script::{self, Kept, Script};
 use crate::settings::{self, DIGITS, Settings};
 use crate::store::{Document, write_atomic};
 use crate::system::Battery;
@@ -338,6 +338,8 @@ pub struct App {
     pub home_at: usize,
     pub popup: Option<Popup>,
     pub script: Option<Script>,
+    /// The revision of the text when `script` was turned on.
+    script_from: u64,
     pub sidebar: bool,
     pub side_focus: bool,
     pub side_at: usize,
@@ -449,12 +451,13 @@ impl App {
             library,
             saved_revision: Some(ed.revision()),
             ed,
-            view: View::default(),
+            view: View::new(console.as_ref().is_some_and(Console::own_font)),
             doc,
             home,
             home_at: 0,
             popup: None,
             script: None,
+            script_from: 0,
             sidebar: state.sidebar.unwrap_or(true),
             side_focus: false,
             side_at: 0,
@@ -980,10 +983,16 @@ impl App {
         match key.code {
             KeyCode::Char('h' | 'w') if ctrl => self.ed.delete_word_left(),
             KeyCode::Backspace if ctrl || alt => self.ed.delete_word_left(),
-            KeyCode::Backspace => self.ed.backspace(),
+            KeyCode::Backspace => match self.small_beside(true) {
+                Some(small) => self.ed.erase_small(small, true),
+                None => self.ed.backspace(),
+            },
             KeyCode::Delete if ctrl || alt => self.ed.delete_word_right(),
             KeyCode::Char('d') if alt => self.ed.delete_word_right(),
-            KeyCode::Delete => self.ed.delete(),
+            KeyCode::Delete => match self.small_beside(false) {
+                Some(small) => self.ed.erase_small(small, false),
+                None => self.ed.delete(),
+            },
             KeyCode::Enter if self.ed.marking() => self.run(Command::Copy),
             KeyCode::Char('j') if ctrl => self.enter(),
             KeyCode::Enter => self.enter(),
@@ -1002,17 +1011,18 @@ impl App {
             KeyCode::Esc => self.run(Command::Menu),
             KeyCode::Char(c) if !ctrl && !alt => {
                 // "=" is always full size, so that sums still work in superscript.
-                let raised = self.script.filter(|_| c != '=').and_then(|s| s.convert(c));
-                if raised.is_none() {
-                    // Anything without a small form, like a space or capital, ends it.
+                let first = before == self.script_from;
+                let small = self.script.filter(|s| c != '=' && self.ed.type_small(c, *s, first));
+                if small.is_none() {
+                    // Anything else, like a space or the next element, ends it.
                     self.script = None;
                 }
                 let answered = c == ' ' && self.offered().is_some();
-                match raised {
-                    Some(raised) => self.ed.insert_char(raised),
+                match small {
+                    Some(script) => self.check_small(script, c),
                     None => {
                         if let Some((script, c)) = self.ed.type_char(c) {
-                            self.say(format!("There's no {} {c}, so this stays as you typed it", script.name()));
+                            self.check_small(script, c);
                         }
                         if c == '=' {
                             // Only when it's typed: erasing back to it shouldn't do this again.
@@ -1041,6 +1051,22 @@ impl App {
             if !matches!(key.code, KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter | KeyCode::Delete) {
                 self.offer();
             }
+        }
+    }
+
+    /// What's drawn small just before the cursor, or just after it.
+    fn small_beside(&self, before: bool) -> Option<Kept> {
+        let kept = self.view.small_beside(&self.ed, self.ed.cursor(), before);
+        kept.filter(|_| self.ed.selection().is_none())
+    }
+
+    /// Say so if `c` was meant to be small and won't look it.
+    fn check_small(&mut self, script: Script, c: char) {
+        let name = script.name();
+        if script.draw(c, true).is_none() {
+            self.say(format!("There's no {name} {c}, so this stays as you typed it"));
+        } else if script.draw(c, self.view.own_font).is_none() {
+            self.say(format!("A {name} {c} only looks small on the text console"));
         }
     }
 
@@ -1317,6 +1343,7 @@ impl App {
             Command::Smaller | Command::Bigger => match &mut self.console {
                 Some(console) => {
                     let size = console.resize_font(command == Command::Bigger);
+                    self.view.own_font = console.own_font();
                     self.font = Some(size);
                     self.say(format!("Text size {size}"));
                 }
@@ -1422,6 +1449,14 @@ impl App {
     fn toggle_script(&mut self, script: Script) {
         if !self.ed.script_selection(script) {
             self.script = if self.script == Some(script) { None } else { Some(script) };
+            self.script_from = self.ed.revision();
+        } else if let Some(text) = self.ed.selected_text()
+            && let Some(c) = script::kept(text)
+                .into_iter()
+                .flat_map(|k| text[k.letters].chars())
+                .find(|c| script.draw(*c, self.view.own_font).is_none())
+        {
+            self.check_small(script, c);
         }
     }
 
@@ -1973,6 +2008,7 @@ mod tests {
                         "End" => KeyCode::End,
                         "Tab" => KeyCode::Tab,
                         "Back" => KeyCode::Backspace,
+                        "Del" => KeyCode::Delete,
                         f => KeyCode::F(f[1..].parse().unwrap()),
                     };
                     self.press(code, KeyModifiers::NONE);
@@ -2048,7 +2084,50 @@ mod tests {
         "T_{C}".chars().for_each(|c| d.app.key(KeyEvent::from(KeyCode::Char(c))));
         assert_eq!(d.app.ed.text(), "Cr₂O₇²⁺ xₙ\nT_{C}");
         let screen = d.draw();
-        assert!(screen.contains("There's no subscript C, so this stays as you typed it"), "{screen}");
+        assert!(screen.contains("A subscript C only looks small on the text console"), "{screen}");
+        d.app.message = None;
+        " x_{!}".chars().for_each(|c| d.app.key(KeyEvent::from(KeyCode::Char(c))));
+        let screen = d.draw();
+        assert!(screen.contains("There's no subscript !, so this stays as you typed it"), "{screen}");
+    }
+
+    #[test]
+    fn sums_use_names_with_small_letters() {
+        if !has_qalc() {
+            return;
+        }
+        for (note, sum, wanted) in [
+            ("F_{g} = 12\n", "F_{g}*2 =", "24"),
+            ("F_{g} = 12\n", "F_g*2 =", "24"),
+            ("K_c = 3\n", "K_{c}+1 =", "4"),
+            ("K_{eq} = 5\nK_{c} = 2\n", "K_{eq}*K_{c} =", "10"),
+        ] {
+            let mut d = desk(&[]);
+            d.app.ed.insert_str(note);
+            sum.chars().for_each(|c| d.app.key(KeyEvent::from(KeyCode::Char(c))));
+            assert!(d.app.sum().is_some_and(|s| s.alone() == wanted), "{note}{sum}\n{}", d.draw());
+        }
+    }
+
+    #[test]
+    fn letters_only_the_console_has_small() {
+        let mut d = desk(&[]);
+        d.keys("K^deq = 2 A^uT x^d2C_");
+        assert_eq!(d.app.ed.text(), "K_{eq} = 2 A^{T} x₂C_");
+        // Terminals have some of the raised capitals.
+        assert!(d.draw().contains("K_{eq} = 2 Aᵀ x₂C_"), "{}", d.draw());
+        d.app.view.own_font = true;
+        assert!(d.draw().contains("Kₑ\u{E171} = 2 Aᵀ x₂C_"), "{}", d.draw());
+        // It opens up around the cursor, and isn't saved any differently.
+        d.keys("<Home><Right><Right>");
+        assert!(d.draw().contains("K_{eq} = 2 Aᵀ"), "{}", d.draw());
+        // From outside, each letter is one key to erase.
+        d.keys("<Home><Right><Del>");
+        assert_eq!(d.app.ed.text(), "K_{q} = 2 A^{T} x₂C_");
+        d.keys("<Right><Right><Right><Right><Back>");
+        assert_eq!(d.app.ed.text(), "K = 2 A^{T} x₂C_");
+        d.keys("^z^z");
+        assert_eq!(d.app.ed.text(), "K_{eq} = 2 A^{T} x₂C_");
     }
 
     fn has_qalc() -> bool {

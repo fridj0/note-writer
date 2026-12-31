@@ -6,7 +6,7 @@ use std::ops::Range;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use crate::md;
-use crate::script::{self, Script, Typed};
+use crate::script::{self, Kept, Script, Typed};
 
 /// Kinds of line that can be switched on and off.
 #[derive(Clone, Copy)]
@@ -118,8 +118,14 @@ impl Editor {
             |at: usize| self.text[..at].unicode_word_indices().next_back().map_or(0, |(i, _)| i);
         let mut start = start_before(at);
         // Unicode splits H₂O into three words. Keep going until it's all covered.
-        while let Some(c) = self.joined_at(start) {
-            start = if is_small(c.0) { start - c.0.len_utf8() } else { start_before(start) };
+        let mut kept = self.kept(start);
+        while self.joined_at(start, &kept) {
+            start = match kept.iter().find(|k| k.range.start < start && start <= k.range.end) {
+                Some(k) => k.range.start,
+                None if self.text[..start].ends_with(is_small) => self.prev(start),
+                None => start_before(start),
+            };
+            kept = self.kept(start);
         }
         start
     }
@@ -130,8 +136,14 @@ impl Editor {
             word.map_or(self.text.len(), |(i, w)| at + i + w.len())
         };
         let mut end = end_after(at);
-        while let Some(c) = self.joined_at(end) {
-            end = if is_small(c.1) { end + c.1.len_utf8() } else { end_after(end) };
+        let mut kept = self.kept(end);
+        while self.joined_at(end, &kept) {
+            end = match kept.iter().find(|k| k.range.start <= end && end < k.range.end) {
+                Some(k) => k.range.end,
+                None if self.text[end..].starts_with(is_small) => self.next(end),
+                None => end_after(end),
+            };
+            kept = self.kept(end);
         }
         end
     }
@@ -175,13 +187,35 @@ impl Editor {
         self.text[line..self.line_end(line)].trim().is_empty()
     }
 
-    /// The characters either side of `at`, if a subscript or superscript joins them.
-    fn joined_at(&self, at: usize) -> Option<(char, char)> {
-        let before = self.text[..at].chars().next_back()?;
-        let after = self.text[at..].chars().next()?;
-        let part = |c: char| c.is_alphanumeric() || is_small(c);
-        let joined = (is_small(before) || is_small(after)) && part(before) && part(after);
-        joined.then_some((before, after))
+    /// What's drawn small in the line that `at` is in.
+    fn kept(&self, at: usize) -> Vec<Kept> {
+        let start = self.line_start(at);
+        script::kept(&self.text[start..self.line_end(at)]).into_iter().map(|k| k.moved(start)).collect()
+    }
+
+    /// Whether a subscript or superscript joins what's either side of `at`.
+    fn joined_at(&self, at: usize, kept: &[Kept]) -> bool {
+        let (before, after) = (self.text[..at].chars().next_back(), self.text[at..].chars().next());
+        let small = |c: Option<char>, mut kept: std::slice::Iter<Kept>, edge: fn(&Kept) -> usize| {
+            let small = c.is_some_and(is_small) || kept.any(|k| edge(k) == at);
+            (small, small || c.is_some_and(char::is_alphanumeric))
+        };
+        let (left, right) = (small(before, kept.iter(), |k| k.range.end), small(after, kept.iter(), |k| k.range.start));
+        let within = kept.iter().any(|k| k.range.start < at && at < k.range.end);
+        within || (left.0 || right.0) && left.1 && right.1
+    }
+
+    /// Where the subscript or superscript that ends at `at` starts.
+    fn small_before(&self, at: usize, script: Script) -> usize {
+        let kept = self.kept(at);
+        let mut start = at;
+        loop {
+            start = match kept.iter().find(|k| k.range.end == start && k.script == script) {
+                Some(k) => k.range.start,
+                None if self.text[..start].ends_with(|c| script::kind(c) == Some(script)) => self.prev(start),
+                None => return start,
+            };
+        }
     }
 
     /// The nearest valid cursor position at or before `at`.
@@ -339,6 +373,44 @@ impl Editor {
         let start = head.len();
         let plain: String = self.text[start..end].chars().map(script::plain).collect();
         self.apply_keeping_cursor(start..end, &format!("^{plain}"));
+    }
+
+    /// Type `c` as a subscript or superscript, joining one that's just before it. This says no
+    /// if there's no small form, or if `c` looks like the next element, as the O in H₂O does.
+    pub fn type_small(&mut self, c: char, script: Script, first: bool) -> bool {
+        if script.draw(c, true).is_none() {
+            return false;
+        }
+        let selection = self.selection();
+        let range = selection.clone().unwrap_or_else(|| self.small_before(self.cursor, script)..self.cursor);
+        let mut letters = if selection.is_some() { String::new() } else { script.read(&self.text[range.clone()]).0 };
+        let capitals = letters.starts_with(char::is_uppercase) && letters.chars().all(char::is_uppercase);
+        if c.is_uppercase() && !first && !capitals {
+            return false;
+        }
+        letters.push(c);
+        let text = script.write(&letters);
+        match script.convert(c).filter(|_| script::kept(&text).is_empty()) {
+            Some(small) => self.insert_char(small),
+            None => self.apply(range, &text, if selection.is_some() { Kind::Other } else { Kind::Type }),
+        }
+        true
+    }
+
+    /// Erase the last letter of something that's drawn small, or the first one. The cursor is
+    /// at that end of it.
+    pub fn erase_small(&mut self, small: Kept, last: bool) {
+        let mut letters: Vec<char> = self.text[small.letters].chars().collect();
+        letters.remove(if last { letters.len() - 1 } else { 0 });
+        let rest = small.script.write(&letters.into_iter().collect::<String>());
+        let start = small.range.start;
+        self.apply(small.range, &rest, Kind::Delete);
+        if !last {
+            self.cursor = start;
+            if let Some(group) = self.undo.last_mut() {
+                group.after = start;
+            }
+        }
     }
 
     pub fn insert_str(&mut self, s: &str) {
@@ -567,9 +639,18 @@ impl Editor {
 
     /// Raise or lower the selected text.
     pub fn script_selection(&mut self, script: Script) -> bool {
-        let Some(range) = self.selection() else {
+        let Some(mut range) = self.selection() else {
             return false;
         };
+        // What's drawn small changes all together, even if only part of it is selected.
+        for k in self.kept(range.start).into_iter().chain(self.kept(range.end)) {
+            if k.range.start < range.end && range.start < k.range.end {
+                range = range.start.min(k.range.start)..range.end.max(k.range.end);
+            }
+        }
+        if !script.read(&self.text[range.clone()]).1 {
+            range.start = self.small_before(range.start, script);
+        }
         let new = script.toggle(&self.text[range.clone()]);
         if new != self.text[range.clone()] {
             self.apply(range.clone(), &new, Kind::Other);
@@ -713,6 +794,16 @@ pub fn hanging_indent(line: &str) -> usize {
     if item.has_marker() { item.len } else { 0 }
 }
 
+/// What's drawn small and has one of its marks at `at`.
+fn kept_at(text: &str, at: usize) -> Option<Kept> {
+    if !text[at..].starts_with(['^', '_', '}']) {
+        return None;
+    }
+    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let line = text[start..].split('\n').next()?;
+    script::kept(line).into_iter().map(|k| k.moved(start)).find(|k| k.range.start == at || k.letters.end == at)
+}
+
 /// Find `needle` ignoring case and treating raised or lowered characters as normal
 /// ones, so searching for "h2o" finds "H₂O".
 pub fn find_in(text: &str, needle: &str, from: usize) -> Option<Range<usize>> {
@@ -725,14 +816,22 @@ pub fn find_in(text: &str, needle: &str, from: usize) -> Option<Range<usize>> {
         }
         let start = from + i;
         let mut want = needle.iter().peekable();
-        let mut end = start;
-        for c in text[start..].chars() {
-            if want.peek().is_none() || !fold(c).all(|f| want.next() == Some(&f)) {
+        let mut at = start;
+        while let Some(next) = want.peek()
+            && let Some(c) = text[at..].chars().next()
+        {
+            // K_{c} looks like Kc.
+            if "^_}".contains(c) && **next != c && let Some(k) = kept_at(text, at) {
+                at = if at == k.range.start { k.letters.start } else { k.range.end };
+                continue;
+            }
+            if !fold(c).all(|f| want.next() == Some(&f)) {
                 break;
             }
-            end += c.len_utf8();
+            at += c.len_utf8();
             if want.peek().is_none() {
-                return Some(start..end);
+                let whole = kept_at(text, at).filter(|k| start <= k.range.start && k.letters.end == at);
+                return Some(start..whole.map_or(at, |k| k.range.end));
             }
         }
     }
@@ -935,7 +1034,7 @@ mod tests {
 
     #[test]
     fn formulas_are_one_word() {
-        for formula in ["H₂O", "Na₂SO₄", "SO₄²⁻", "x²", "eˣ⁺¹", "¹⁴C"] {
+        for formula in ["H₂O", "Na₂SO₄", "SO₄²⁻", "x²", "eˣ⁺¹", "¹⁴C", "F_{g}", "v_f", "K_{eq}²", "A^{T}x"] {
             let mut e = Editor::new(format!("use {formula} now"));
             let (start, end) = (4, 4 + formula.len());
             assert_eq!((e.word_right(start), e.word_left(end)), (end, start), "{formula}");
@@ -966,6 +1065,47 @@ mod tests {
         assert_eq!(e.text(), "H₂O");
         assert!(e.script_selection(Script::Sub));
         assert_eq!(e.text(), "H2O");
+        // Letters that Unicode has no small form of.
+        for (text, range, small, back) in [
+            ("Keq = 2", 1..3, "K_{eq} = 2", "Keq = 2"),
+            ("x₂C", 4..5, "x_{2C}", "x2C"),
+            ("x_{2}C", 5..6, "x_{2}_{C}", "x_{2}C"),
+        ] {
+            let mut e = Editor::new(text.into());
+            e.select(range);
+            e.script_selection(Script::Sub);
+            assert_eq!(e.text(), small);
+            // Part of it being selected is enough.
+            e.select(small.find('C').unwrap_or(3)..small.find('C').unwrap_or(3) + 1);
+            e.script_selection(Script::Sub);
+            assert_eq!(e.text(), back);
+        }
+    }
+
+    #[test]
+    fn small_letters_type_and_erase_one_at_a_time() {
+        let mut e = at_end("K");
+        for (c, first, wanted) in [('e', true, "Kₑ"), ('q', false, "K_{eq}"), ('2', false, "K_{eq2}")] {
+            assert!(e.type_small(c, Script::Sub, first));
+            assert_eq!((e.text(), e.cursor()), (wanted, wanted.len()));
+        }
+        // A capital is the next element, unless it's in with others.
+        assert!(!e.type_small('O', Script::Sub, false) && !e.type_small('!', Script::Sub, true));
+        for (at_the_end, wanted) in [(true, "K_{eq}"), (false, "K_{q}"), (true, "K")] {
+            let kept = e.kept(0).remove(0);
+            e.move_to(if at_the_end { kept.range.end } else { kept.range.start }, false);
+            e.erase_small(kept, at_the_end);
+            assert_eq!((e.text(), e.cursor()), (wanted, if at_the_end { wanted.len() } else { 1 }));
+        }
+        while e.undo() {}
+        assert_eq!(e.text(), "K");
+        for (c, wanted) in [('T', "K^{T}"), ('S', "K^{TS}")] {
+            assert!(e.type_small(c, Script::Super, c == 'T'));
+            assert_eq!(e.text(), wanted);
+        }
+        e.select_all();
+        assert!(e.type_small('T', Script::Super, true));
+        assert_eq!(e.text(), "^{T}");
     }
 
     #[test]
@@ -1029,6 +1169,13 @@ mod tests {
         assert_eq!(find_in("abc", "", 0), None);
         assert_eq!(find_in("ab", "abc", 0), None);
         assert_eq!(find_all("x² x2 X²", "x2").len(), 3);
+        // What's drawn small is found by how it looks, or by how it's written.
+        let text = "one\nK_{eq}² Kc K_c K_{c}, my_file";
+        assert_eq!(find_all(text, "kc").len(), 3);
+        for (needle, wanted) in [("keq2", "K_{eq}²"), ("keq", "K_{eq}"), ("Ke", "K_{e"), ("K_{E", "K_{e"), ("eq", "eq"), ("q2", "q}²"), ("kc, m", "K_{c}, m")] {
+            assert_eq!(find_in(text, needle, 0).map(|r| &text[r]), Some(wanted));
+        }
+        assert_eq!(find_in(text, "myfile", 0), None);
     }
 
     #[test]
@@ -1041,8 +1188,15 @@ mod tests {
             seed ^= seed >> 7;
             seed ^= seed << 17;
             let n = (seed >> 8) as usize;
-            match seed % 24 {
-                21.. => _ = e.type_char(['^', '_', '{', '}', '2', 'n', '-', ' '][n % 8]),
+            match seed % 28 {
+                24.. => _ = e.type_small(['q', 'C', '2', 'a'][n % 4], [Script::Super, Script::Sub][n / 4 % 2], n.is_multiple_of(3)),
+                23 if !e.kept(e.cursor()).is_empty() => {
+                    let kept = e.kept(e.cursor()).remove(0);
+                    let last = n.is_multiple_of(2);
+                    e.move_to(if last { kept.range.end } else { kept.range.start }, false);
+                    e.erase_small(kept, last);
+                }
+                21..=23 => _ = e.type_char(['^', '_', '{', '}', '2', 'n', '-', ' '][n % 8]),
                 18 => e.toggle_around(["*", "**"][n % 2]),
                 19 => e.toggle_line([LineKind::Heading, LineKind::Bullet][n % 2]),
                 20 => e.toggle_line([LineKind::Number, LineKind::Quote][n % 2]),

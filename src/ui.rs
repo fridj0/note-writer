@@ -16,7 +16,7 @@ use crate::md::{self, Tag};
 use crate::script::Script;
 use crate::system::Battery;
 use crate::theme::{Slot, Theme};
-use crate::view::cells;
+use crate::view::Small;
 
 /// The widest a line of text gets, which keeps it comfortable to read.
 const COLUMN: u16 = 72;
@@ -460,12 +460,14 @@ fn text(buf: &mut Buffer, area: Rect, app: &mut App, top: u16) -> Range<usize> {
 
     let mut in_code = rows.first().is_some_and(|(line, _)| md::in_code(source, *line));
     let mut tags = Vec::new();
+    let mut small = Small::default();
     let mut tagged = None;
     for (y, (line_at, row)) in rows.iter().enumerate() {
         let y = inner.y + y as u16;
         let line = &source[*line_at..app.ed.line_end(*line_at)];
         if tagged != Some(*line_at) {
             tags = md::tags(line, in_code);
+            small = app.view.small(&app.ed, *line_at);
             in_code ^= md::is_fence(line);
             tagged = Some(*line_at);
         }
@@ -479,13 +481,13 @@ fn text(buf: &mut Buffer, area: Rect, app: &mut App, top: u16) -> Range<usize> {
         }
         let mut x = row.indent;
         for (i, g) in line[row.start..row.end].grapheme_indices(true) {
-            let w = cells(g);
+            let i = row.start + i;
+            let w = small.cells(i, g);
             // Spaces that hang off the end of a row aren't drawn.
             if w == 0 || x + w > inner.width as usize {
                 x += w;
                 continue;
             }
-            let i = row.start + i;
             let at = line_at + i;
             let tag = tags[i];
             let mut style = tag_style(theme, tag);
@@ -498,6 +500,8 @@ fn text(buf: &mut Buffer, area: Rect, app: &mut App, top: u16) -> Range<usize> {
                     theme.style(Slot::Bright, Slot::Select)
                 };
             }
+            let mut letter = [0; 4];
+            let g = small.draw(i, g).map_or(g, |c| c.encode_utf8(&mut letter));
             let symbol = match (tag, g) {
                 (Tag::Bullet, "-" | "*" | "+") => "•",
                 (Tag::Quote, ">") if i < 8 => "│",

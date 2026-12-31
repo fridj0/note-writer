@@ -1,10 +1,14 @@
 //! Word wrap, scrolling, and moving by screen rows. Only the lines near the
 //! screen are ever laid out, so long notes cost no more than short ones.
 
+use std::cell::RefCell;
+
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::editor::{Editor, hanging_indent};
+use crate::md::{self, Tag};
+use crate::script::{self, Kept};
 
 const TAB: usize = 4;
 
@@ -17,6 +21,42 @@ pub fn cells(g: &str) -> usize {
     }
 }
 
+/// The parts of a line that aren't drawn as they're typed: `F_{g}` is an F and a small g.
+#[derive(Default)]
+pub struct Small {
+    kept: Vec<Kept>,
+    own_font: bool,
+}
+
+impl Small {
+    fn at(&self, i: usize) -> Option<&Kept> {
+        let n = self.kept.partition_point(|k| k.range.end <= i);
+        self.kept.get(n).filter(|k| k.range.contains(&i))
+    }
+
+    /// Columns that the grapheme `g`, at `i` in the line, takes up on screen.
+    pub fn cells(&self, i: usize, g: &str) -> usize {
+        match self.at(i) {
+            Some(k) => usize::from(k.letters.contains(&i)),
+            None => cells(g),
+        }
+    }
+
+    /// What to draw for the grapheme `g` at `i`, if that's something small.
+    pub fn draw(&self, i: usize, g: &str) -> Option<char> {
+        self.at(i)?.script.draw(g.chars().next()?, self.own_font)
+    }
+
+    /// Whether `i` is part way through something small, where the cursor would open it up.
+    fn inside(&self, i: usize) -> bool {
+        self.at(i).is_some_and(|k| k.range.start < i)
+    }
+
+    fn width(&self, line: &str, from: usize, to: usize) -> usize {
+        line[from..to].grapheme_indices(true).map(|(i, g)| self.cells(from + i, g)).sum()
+    }
+}
+
 /// One screen row of a line: byte offsets within the line, and the columns to
 /// leave blank before it.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,7 +66,7 @@ pub struct Row {
     pub indent: usize,
 }
 
-pub fn wrap(line: &str, width: usize) -> Vec<Row> {
+pub fn wrap(line: &str, small: &Small, width: usize) -> Vec<Row> {
     let hang = match hanging_indent(line) {
         h if h <= width / 2 => h,
         _ => 0,
@@ -37,7 +77,7 @@ pub fn wrap(line: &str, width: usize) -> Vec<Row> {
     // Start of the last word, and the column it starts at.
     let mut word = (0, 0);
     for (i, g) in line.grapheme_indices(true) {
-        let w = cells(g);
+        let w = small.cells(i, g);
         if g.chars().all(char::is_whitespace) {
             // Spaces at the end of a row hang past the edge instead of wrapping.
             col += w;
@@ -70,9 +110,13 @@ struct Top {
 pub struct View {
     pub width: usize,
     pub height: usize,
+    /// Whether the screen uses nw's own font, which has every letter small.
+    pub own_font: bool,
     top: Top,
     /// The column that up and down try to stay in.
     goal: Option<usize>,
+    /// Where the lines that start and end code blocks are, at some revision of the text.
+    fences: RefCell<Option<(u64, Vec<usize>)>>,
 }
 
 /// Where a text position appears.
@@ -84,23 +128,69 @@ struct Spot {
 }
 
 impl View {
+    pub fn new(own_font: bool) -> View {
+        View { own_font, ..View::default() }
+    }
+
     /// Go back to the top, for a different note.
     pub fn restart(&mut self) {
-        *self = View { width: self.width, height: self.height, ..View::default() };
+        *self = View { width: self.width, height: self.height, own_font: self.own_font, ..View::default() };
+    }
+
+    /// What's drawn small in the line that starts at `line`. Whatever the cursor is inside
+    /// is left as it's typed, so that it can be changed.
+    pub fn small(&self, ed: &Editor, line: usize) -> Small {
+        let text = &ed.text()[line..ed.line_end(line)];
+        let mut kept = script::kept(text);
+        let cursor = ed.cursor();
+        kept.retain(|k| {
+            // A letter on its own might be the start of a longer word.
+            let end = k.range.end + usize::from(!k.braces());
+            let inside = line + k.range.start < cursor && cursor < line + end;
+            !inside && text[k.letters.clone()].chars().all(|c| k.script.draw(c, self.own_font).is_some())
+        });
+        if !kept.is_empty() {
+            let tags = md::tags(text, self.in_code(ed, line));
+            kept.retain(|k| !matches!(tags[k.range.start], Tag::Code | Tag::Mark | Tag::Link | Tag::Rule));
+        }
+        Small { kept, own_font: self.own_font }
+    }
+
+    /// The same as `md::in_code`, but quicker when asked about many lines.
+    fn in_code(&self, ed: &Editor, line: usize) -> bool {
+        let mut known = self.fences.borrow_mut();
+        let (revision, fences) = known.get_or_insert_with(|| (ed.revision(), md::fences(ed.text())));
+        if *revision != ed.revision() {
+            (*revision, *fences) = (ed.revision(), md::fences(ed.text()));
+        }
+        fences.partition_point(|f| *f < line) % 2 == 1
+    }
+
+    /// What's drawn small right before `at`, or right after it.
+    pub fn small_beside(&self, ed: &Editor, at: usize, before: bool) -> Option<Kept> {
+        let line = ed.line_start(at);
+        let edge = |k: &Kept| line + if before { k.range.end } else { k.range.start };
+        let kept = self.small(ed, line).kept.into_iter().find(|k| edge(k) == at)?;
+        Some(kept.moved(line))
+    }
+
+    fn rows(&self, ed: &Editor, line: usize) -> Vec<Row> {
+        wrap(&ed.text()[line..ed.line_end(line)], &self.small(ed, line), self.width)
     }
 
     fn locate(&self, ed: &Editor, at: usize) -> Spot {
         let line = ed.line_start(at);
         let text = &ed.text()[line..ed.line_end(at)];
-        let rows = wrap(text, self.width);
+        let small = self.small(ed, line);
+        let rows = wrap(text, &small, self.width);
         let row = rows.iter().rposition(|r| r.start <= at - line).unwrap_or(0);
         let r = &rows[row];
-        let col = r.indent + text[r.start..at - line].graphemes(true).map(cells).sum::<usize>();
+        let col = r.indent + small.width(text, r.start, at - line);
         Spot { line, row, col: col.min(self.width), rows }
     }
 
     fn line_rows(&self, ed: &Editor, line: usize) -> usize {
-        wrap(&ed.text()[line..ed.line_end(line)], self.width).len()
+        self.rows(ed, line).len()
     }
 
     fn up(&self, ed: &Editor, p: Top) -> Option<Top> {
@@ -122,16 +212,20 @@ impl View {
     /// The position in a screen row nearest to column `col`.
     fn at_column(&self, ed: &Editor, p: Top, col: usize) -> usize {
         let text = &ed.text()[p.line..ed.line_end(p.line)];
-        let rows = wrap(text, self.width);
+        let small = self.small(ed, p.line);
+        let rows = wrap(text, &small, self.width);
         let r = &rows[p.row.min(rows.len() - 1)];
         let mut x = r.indent;
         let mut last = r.start;
         for (i, g) in text[r.start..r.end].grapheme_indices(true) {
-            if x >= col {
-                return p.line + r.start + i;
+            let i = r.start + i;
+            if !small.inside(i) {
+                if x >= col {
+                    return p.line + i;
+                }
+                last = i;
             }
-            x += cells(g);
-            last = r.start + i;
+            x += small.cells(i, g);
         }
         // The end of a wrapped row belongs to the next one, so stop just before it.
         let is_last = r.end == text.len();
@@ -212,8 +306,7 @@ impl View {
         let mut skip = self.top.row;
         while out.len() < self.height {
             let end = ed.line_end(line);
-            let rows = wrap(&ed.text()[line..end], self.width);
-            out.extend(rows.into_iter().skip(skip).map(|r| (line, r)));
+            out.extend(self.rows(ed, line).into_iter().skip(skip).map(|r| (line, r)));
             skip = 0;
             if end == ed.text().len() {
                 break;
@@ -241,7 +334,7 @@ mod tests {
     use super::*;
 
     fn wrapped(line: &str, width: usize) -> Vec<String> {
-        wrap(line, width)
+        wrap(line, &Small::default(), width)
             .iter()
             .map(|r| format!("{}{}", " ".repeat(r.indent), &line[r.start..r.end]))
             .collect()
@@ -270,7 +363,7 @@ mod tests {
     fn no_row_is_too_wide_and_no_text_is_lost() {
         let line = "- Mitochondria 🇳🇿 make ATP; e\u{301}ach\tcell has manymanymanymanymany 漢字漢字漢字.";
         for width in 4..60 {
-            let rows = wrap(line, width);
+            let rows = wrap(line, &Small::default(), width);
             assert_eq!(rows[0].start, 0);
             assert_eq!(rows.last().unwrap().end, line.len());
             for pair in rows.windows(2) {
@@ -332,5 +425,62 @@ mod tests {
         ed.insert_str("é");
         v.follow(&ed);
         assert_eq!(v.cursor_cell(&ed), Some((0, 1)));
+    }
+
+    /// What's on screen, one line per row.
+    fn drawn(v: &View, ed: &Editor) -> String {
+        let row = |(line, r): &(usize, Row)| {
+            let small = v.small(ed, *line);
+            let text = &ed.text()[line + r.start..line + r.end];
+            let shown = text.grapheme_indices(true).filter_map(|(i, g)| {
+                let i = r.start + i;
+                let wanted = if small.draw(i, g).is_some() { format!("<{g}>") } else { g.to_owned() };
+                (small.cells(i, g) > 0).then_some(wanted)
+            });
+            " ".repeat(r.indent) + &shown.collect::<String>()
+        };
+        v.visible(ed).iter().map(row).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn small_letters_open_up_around_the_cursor() {
+        let text = "F_{g} and K_{eq}, v_f\n`a_b` x_n\n```\nK_{c}\n```\n[K_{c}](a_b)";
+        let mut ed = Editor::new(text.into());
+        let mut v = View { own_font: true, ..view(40, 10) };
+        assert_eq!(drawn(&v, &ed), "F<g> and K<e><q>, v<f>\n`a_b` x_n\n```\nK_{c}\n```\n[K_{c}](a_b)");
+        for (at, wanted) in [(1, "F<g>"), (2, "F_{g}"), (4, "F_{g}"), (5, "F<g>")] {
+            ed.move_to(at, false);
+            assert!(drawn(&v, &ed).starts_with(&format!("{wanted} and")), "{at}");
+        }
+        // One letter only gets small once the cursor has left it.
+        ed.move_to(21, false);
+        assert!(drawn(&v, &ed).contains("v_f\n"));
+        ed.move_to(22, false);
+        assert!(drawn(&v, &ed).contains("v<f>\n"));
+        v.own_font = false;
+        ed.move_to(0, false);
+        assert_eq!(drawn(&v, &ed), text);
+    }
+
+    #[test]
+    fn small_letters_wrap_and_move_as_they_look() {
+        let mut ed = Editor::new("abcdefgh\naF_{gcdb} b\nabcdefgh".into());
+        let mut v = View { own_font: true, ..view(8, 10) };
+        assert_eq!(drawn(&v, &ed), "abcdefgh\naF<g><c><d><b> b\nabcdefgh");
+        // Up and down never stop part way through one, and remember the column.
+        for (from, over, down) in [(1, 10, 22), (2, 11, 23), (4, 18, 25), (6, 18, 27), (7, 19, 28)] {
+            ed.move_to(from, false);
+            v.forget_column();
+            for wanted in [over, down] {
+                let to = v.move_rows(&ed, 1);
+                assert_eq!(to, wanted, "from {from}");
+                ed.move_to(to, false);
+            }
+        }
+        ed.move_to(18, false);
+        assert_eq!(v.cursor_cell(&ed), Some((1, 6)));
+        // Going in shows all of it, which takes more room.
+        ed.move_to(17, false);
+        assert_eq!(drawn(&v, &ed), "abcdefgh\naF_{gcdb\n} b\nabcdefgh");
     }
 }

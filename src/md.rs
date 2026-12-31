@@ -30,6 +30,16 @@ pub fn in_code(text: &str, at: usize) -> bool {
     text[..at].lines().filter(|l| is_fence(l)).count() % 2 == 1
 }
 
+/// Where each line that starts or ends a code block is.
+pub fn fences(text: &str) -> Vec<usize> {
+    let mut at = 0;
+    let starts = text.split('\n').map(|line| {
+        at += line.len() + 1;
+        (at - line.len() - 1, line)
+    });
+    starts.filter(|(_, line)| is_fence(line)).map(|(at, _)| at).collect()
+}
+
 pub fn is_rule(line: &str) -> bool {
     let l = line.trim();
     l.len() >= 3 && ["-", "*", "_"].iter().any(|c| l.trim_start_matches(c).is_empty())
@@ -121,7 +131,7 @@ fn inline(line: &str, from: usize, to: usize, base: Tag, tags: &mut [Tag]) {
                     continue;
                 }
             }
-            b'*' | b'_' | b'~' if !(bytes[i] == b'_' && word_before) => {
+            b'*' | b'_' | b'~' if !(bytes[i] == b'_' && (word_before || rest.starts_with("_{"))) => {
                 let double = [&rest[..1], &rest[..1]].concat();
                 let (mark, tag) = match bytes[i] {
                     b'~' if rest.starts_with("~~") => ("~~", Tag::Done),
@@ -241,6 +251,7 @@ mod tests {
             ("snake_case_name", "..............."),
             ("2 * 3 * 4", "........."),
             ("5*3", "..."),
+            ("(a)_{b} _c_", "........mEm"),
             ("`a*b*`", "mCCCCm"),
             ("[a](b)", "mLmmmm"),
             ("~~a~~", "mmdmm"),
@@ -260,6 +271,7 @@ mod tests {
         assert!(in_code(text, 6));
         assert!(!in_code(text, 12));
         assert_eq!(tags("**b**", true), [Tag::Code; 5]);
+        assert_eq!(fences(text), [2, 8]);
     }
 
     #[test]

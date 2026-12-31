@@ -7,6 +7,7 @@ A console font holds at most 512 glyphs, so this picks the characters that notes
 need, and adds the superscript and subscript letters that Terminus doesn't have.
 Get the source from https://terminus-font.sourceforge.net (version 4.49.1).
 """
+import string
 import struct
 import sys
 from pathlib import Path
@@ -17,7 +18,13 @@ SIZES = [16, 18, 20, 22, 24, 28, 32]
 LETTERS_FROM = {18: "12n", 20: "12n", 22: "16n", 24: "16n", 28: "18b", 32: "22b"}
 
 SUPER = dict(zip("abcdefghijklmnoprstuvwxyz", "ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ"))
+SUPER |= dict(zip("ABDEGHIJKLMNOPRTUVW", "ᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂ"))
 SUB = dict(zip("aehijklmnoprstuvx", "ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ"))
+# The letters that Unicode has no small form of get private characters, which nw only
+# ever draws and never saves. src/script.rs has the same numbers.
+for letter in string.ascii_letters:
+    SUPER.setdefault(letter, chr(0xE000 + ord(letter)))
+    SUB.setdefault(letter, chr(0xE100 + ord(letter)))
 
 ASCII = [chr(c) for c in range(0x20, 0x7F)]
 # Most needed first: whatever doesn't fit in 512 is dropped from the end.
@@ -38,7 +45,7 @@ WANTED = (
 # Characters Terminus lacks but has an identical shape for.
 SAME_AS = {"∑": "Σ", "�": "?"}
 
-# 16 pixel small letters, five rows high plus ascenders and descenders:
+# 16 pixel small letters, five rows high plus ascenders and descenders, and seven for capitals:
 # name: (rows above the x-height line, rows)
 TINY = {
     "a": (0, ".##. ...# .### #..# .###"),
@@ -57,6 +64,7 @@ TINY = {
     "n": (0, "###. #..# #..# #..# #..#"),
     "o": (0, ".##. #..# #..# #..# .##."),
     "p": (0, "###. #..# #..# #..# ###. #... #..."),
+    "q": (0, ".### #..# #..# #..# .### ...# ...#"),
     "r": (0, "#.## ##.. #... #... #..."),
     "s": (0, ".### #... .##. ...# ###."),
     "t": (2, ".#.. .#.. ###. .#.. .#.. .#.. ..##"),
@@ -66,6 +74,32 @@ TINY = {
     "x": (0, "#..# #..# .##. #..# #..#"),
     "y": (0, "#..# #..# #..# #..# .### ...# .##."),
     "z": (0, "#### ...# .##. #... ####"),
+    "A": (2, ".##. #..# #..# #### #..# #..# #..#"),
+    "B": (2, "###. #..# #..# ###. #..# #..# ###."),
+    "C": (2, ".##. #..# #... #... #... #..# .##."),
+    "D": (2, "###. #..# #..# #..# #..# #..# ###."),
+    "E": (2, "#### #... #... ###. #... #... ####"),
+    "F": (2, "#### #... #... ###. #... #... #..."),
+    "G": (2, ".##. #..# #... #.## #..# #..# .##."),
+    "H": (2, "#..# #..# #..# #### #..# #..# #..#"),
+    "I": (2, "###. .#.. .#.. .#.. .#.. .#.. ###."),
+    "J": (2, "..## ...# ...# ...# ...# #..# .##."),
+    "K": (2, "#..# #..# #.#. ##.. #.#. #..# #..#"),
+    "L": (2, "#... #... #... #... #... #... ####"),
+    "M": (2, "#...# ##.## #.#.# #.#.# #...# #...# #...#"),
+    "N": (2, "#..# ##.# ##.# #.## #.## #..# #..#"),
+    "O": (2, ".##. #..# #..# #..# #..# #..# .##."),
+    "P": (2, "###. #..# #..# ###. #... #... #..."),
+    "Q": (2, ".##. #..# #..# #..# #..# #..# .##. ...#"),
+    "R": (2, "###. #..# #..# ###. #.#. #..# #..#"),
+    "S": (2, ".### #... #... .##. ...# ...# ###."),
+    "T": (2, "##### ..#.. ..#.. ..#.. ..#.. ..#.. ..#.."),
+    "U": (2, "#..# #..# #..# #..# #..# #..# .##."),
+    "V": (2, "#...# #...# #...# .#.#. .#.#. ..#.. ..#.."),
+    "W": (2, "#...# #...# #...# #.#.# #.#.# ##.## #...#"),
+    "X": (2, "#...# #...# .#.#. ..#.. .#.#. #...# #...#"),
+    "Y": (2, "#...# #...# .#.#. ..#.. ..#.. ..#.. ..#.."),
+    "Z": (2, "#### ...# ...# ..#. .#.. #... ####"),
 }
 
 
@@ -97,11 +131,15 @@ def box(rows):
     return ys[0], ys[-1], min(xs), max(xs)
 
 
-def place(letter, width, height, baseline, letter_baseline):
-    """Draw a small letter centred in a cell, standing on `baseline`."""
-    _, _, left, right = box(letter)
+def place(letter, width, height, baseline, letter_baseline, fit):
+    """Draw a small letter centred in a cell, standing on `baseline`.
+
+    With `fit`, it moves up or down if part of it would be cut off."""
+    top, bottom, left, right = box(letter)
     dx = (width - (right - left + 1)) // 2 - left
     dy = baseline - letter_baseline
+    if fit:
+        dy = min(max(dy, -top), height - 1 - bottom)
     out = [[0] * width for _ in range(height)]
     for y, row in enumerate(letter):
         for x, v in enumerate(row):
@@ -126,7 +164,9 @@ def add_small_letters(size, source, width, height, glyphs):
         for normal, raised in table.items():
             if raised not in glyphs:
                 rows, own_baseline = letter(normal)
-                glyphs[raised] = place(rows, width, height, baseline, own_baseline)
+                # The letters Unicode has lose a dot of a stem at most, but a T would lose its bar.
+                fit = normal.isupper() or "\ue000" <= raised <= "\uf8ff"
+                glyphs[raised] = place(rows, width, height, baseline, own_baseline, fit)
 
 
 def hollow(rows, stroke):

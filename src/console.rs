@@ -90,6 +90,11 @@ impl Console {
         }
     }
 
+    /// Whether nw's own font is in use, rather than the one from before.
+    pub fn own_font(&self) -> bool {
+        self.font_changed
+    }
+
     /// Make the text bigger or smaller, returning the new height.
     pub fn resize_font(&mut self, bigger: bool) -> u32 {
         let next = if bigger { self.size + 1 } else { self.size.saturating_sub(1) };

@@ -42,7 +42,11 @@ Type `_` for subscript and `^` for superscript, and it changes as you write:
 Use `{ }` for more than a number or one letter. Names like `my_file_2`, links and code are
 left alone. If it changes something you didn't want changed, Ctrl+Z puts back what you typed.
 
-Some characters have no small version, such as subscript capitals, so those stay as typed.
+Unicode has no small version of some letters, such as the g in `F_{g}` or any subscript capital.
+nw's own font does, so on the text console `F_{g}`, `K_{eq}` and `v_f` look small too. The file
+keeps them exactly as you typed them, and so does a terminal window. Move the cursor into one to
+change it. Apart from `+ - = ( )`, symbols have no small version and stay as typed.
+
 Format > Subscript and Superscript do the same job without the symbols.
 
 ### Calculator
