@@ -2,7 +2,10 @@
 Description=Notes only
 Documentation=man:systemd.special(7)
 Requires=basic.target
-Wants=nw-session.service systemd-logind.service systemd-user-sessions.service NetworkManager.service
+# The boot splash has to be told to quit. Left running, it crashes over the top of nw.
+Wants=plymouth-quit.service plymouth-quit-wait.service
+# TLP is here because it saves power. Anything not installed is skipped.
+Wants=nw-session.service systemd-logind.service systemd-user-sessions.service NetworkManager.service tlp.service
 After=basic.target rescue.service rescue.target
 Conflicts=rescue.service rescue.target
 AllowIsolate=yes

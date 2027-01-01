@@ -1,0 +1,25 @@
+// A fastfetch page for nw. Copy this folder to ~/.config/fastfetch, then run: fastfetch
+{
+  "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/master/doc/json_schema.json",
+  "logo": { "type": "file-raw", "source": "~/.config/fastfetch/nw.txt", "width": 60, "height": 21, "padding": { "left": 1, "right": 3 } },
+  "display": { "separator": "  ", "key": { "width": 11 }, "color": { "keys": "bright_blue", "title": "bright_yellow" } },
+  "modules": [
+    "break",
+    { "type": "title", "format": "{#bright_yellow}nw{#} on {host-name}" },
+    { "type": "custom", "format": "{#bright_magenta}Notes, and not much else" },
+    "break",
+    { "type": "command", "key": "Notes", "text": "find -L ~/Notes -name '.*' -prune -o -name '*.md' -print | wc -l" },
+    { "type": "command", "key": "Classes", "text": "find -L ~/Notes -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\\n' | sort | paste -sd, | sed 's/,/, /g'" },
+    { "type": "command", "key": "Last one", "text": "find -L ~/Notes -name '.*' -prune -o -name '*.md' -printf '%T@ %P\\n' | sort -rn | head -n 1 | sed 's/^[^ ]* //; s/\\.md$//'" },
+    { "type": "command", "key": "Words", "text": "find -L ~/Notes -name '.*' -prune -o -name '*.md' -exec cat {} + | wc -w" },
+    "break",
+    { "type": "battery", "key": "Battery", "format": "{capacity} {status}" },
+    { "type": "command", "key": "Using", "text": "cat /sys/class/power_supply/BAT*/status /sys/class/power_supply/BAT*/power_now 2>/dev/null | awk '/^Discharging/ { on = 1 } /^[0-9]/ && on { printf \"%.1f W\\n\", $1 / 1e6 }'" },
+    { "type": "wifi", "key": "Wi-Fi", "format": "{ssid}" },
+    { "type": "memory", "key": "Memory", "format": "{used} of {total}" },
+    { "type": "uptime", "key": "On for" },
+    { "type": "kernel", "key": "Linux", "format": "{release}" },
+    "break",
+    { "type": "colors", "symbol": "block" }
+  ]
+}

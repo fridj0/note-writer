@@ -170,17 +170,34 @@ It never deletes anything there. If you edited a note on the stick, that version
 
 ## Starting straight into notes (optional)
 
-`boot/setup.sh` adds a mode that starts `nw` and little else. Your normal boot stays as it is.
+`boot/setup.sh` adds **Notes** to the boot menu. It starts `nw` and little else, to save power
+and time. Your normal way of starting stays as it is.
 
     sudo bash boot/setup.sh
 
-To try it once, restart, press `e` on your usual entry in the boot menu, and add
-`systemd.unit=nw.target` to the end of the line of options. It is gone on the next restart.
+Restart, and press `n` in the boot menu or choose Notes at the end of it. Then type your login
+password, and `nw` opens. Quitting `nw` gives a normal shell, and `exit` signs out.
 
-**This mode opens your notes without asking for a login password.** Anyone who can start
-the laptop could read them, unless its disk is encrypted. Quitting `nw` gives a normal login.
+- **What runs:** Wi-Fi, TLP if you have it, and signing in. Bluetooth, printing, SSH and the
+  rest don't start. To use one anyway: `sudo systemctl start bluetooth`.
+- **The screen goes off after 5 minutes without a key.** Press Shift to bring it back. To change
+  that, edit `consoleblank=300` (in seconds) in `/boot/grub/custom.cfg`. `nw` won't wait longer
+  than 10 minutes.
+- **Without a password:** add `--no-password`. Then anyone who starts the laptop can read your
+  notes and use your account.
+- **To remove it:** `sudo bash boot/setup.sh --remove`
 
-To remove it: `sudo bash boot/setup.sh --remove`
+The menu entry is for GRUB. With anything else, the script tells you what to add to the line of
+options when starting.
+
+## A fastfetch page (optional)
+
+`extras/fastfetch` has the `nw` logo and a page for [fastfetch](https://github.com/fastfetch-cli/fastfetch)
+with your notes, classes, words and battery. If you don't have your own fastfetch settings:
+
+    mkdir -p ~/.config/fastfetch && cp extras/fastfetch/* ~/.config/fastfetch/
+
+Then run `fastfetch`. It looks for notes in `~/Notes`, which you can change in `config.jsonc`.
 
 ## Licence
 

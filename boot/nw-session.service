@@ -1,23 +1,23 @@
 [Unit]
 Description=Notes on the first console
-After=systemd-user-sessions.service systemd-logind.service plymouth-quit-wait.service getty@tty1.service
+After=systemd-user-sessions.service plymouth-quit-wait.service getty@tty1.service bluetooth.service
 Conflicts=getty@tty1.service
-# Quitting, or a problem, gives an ordinary login prompt.
-OnSuccess=getty@tty1.service
-OnFailure=getty@tty1.service
+Before=nw.target
 
 [Service]
-User=@USER@
-PAMName=login
-WorkingDirectory=~
-Environment=TERM=linux
-ExecStart=@NW@
-StandardInput=tty-fail
+# nw.sh opens nw when it sees NW_START. It's read by the login shell.
+Environment=TERM=linux NW_START=1
+ExecStart=-/sbin/agetty --noreset --noclear @LOGIN@ tty1 linux
+Restart=always
+RestartSec=0
+# bluetooth.conf looks for this.
+RuntimeDirectory=nw-session
+StandardInput=tty
 StandardOutput=tty
-StandardError=journal
 TTYPath=/dev/tty1
 TTYReset=yes
 TTYVHangup=yes
 TTYVTDisallocate=yes
 UtmpIdentifier=tty1
-UtmpMode=user
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
