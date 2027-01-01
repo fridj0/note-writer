@@ -176,6 +176,16 @@ def hollow(rows, stroke):
     return [[0 if inside(y, x) else v for x, v in enumerate(r)] for y, r in enumerate(rows)]
 
 
+def middle(rows, like):
+    """Move a shape up or down to be level with the middle of another."""
+    top, bottom, _, _ = box(rows)
+    like_top, like_bottom, _, _ = box(like)
+    # Rounds down the screen, which is nearer the middle of the small letters.
+    down = -((top + bottom - like_top - like_bottom) // 2)
+    blank = [[0] * len(rows[0])]
+    return blank * down + rows[:len(rows) - down]
+
+
 def write_psf(path, width, height, glyphs):
     """PSF version 2, with ASCII at its own positions as the kernel expects."""
     slots = [None] * 512
@@ -223,6 +233,8 @@ def main():
         # Terminus has a filled square but no empty one to go with it.
         top, bottom, _, _ = box(glyphs["─"])
         glyphs.setdefault("□", hollow(glyphs["■"], bottom - top + 1))
+        # Terminus has it up where an accent goes, which looks odd in ~/Notes.
+        glyphs["~"] = middle(glyphs["~"], glyphs["-"])
         for char, like in SAME_AS.items():
             glyphs.setdefault(char, glyphs[like])
         missing = [c for c in WANTED if c not in glyphs]
