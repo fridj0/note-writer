@@ -23,6 +23,31 @@ struct Edit {
     inserted: String,
 }
 
+impl Edit {
+    /// Allow for something `len` long that was slipped in at `at`, from just after this edit was
+    /// made, or from just before it if `back` is false. Moves `at` to where that is on the other
+    /// side of this edit. If it's in the middle of what this changed, this only covers what's in
+    /// front of it from now on, and the rest becomes another edit.
+    fn make_room(&mut self, at: &mut usize, len: usize, back: bool) -> Option<Edit> {
+        let (near, far) = match back {
+            true => (&mut self.inserted, self.removed.len()),
+            false => (&mut self.removed, self.inserted.len()),
+        };
+        if *at <= self.at {
+            self.at += len;
+            return None;
+        }
+        if *at >= self.at + near.len() {
+            *at = *at - near.len() + far;
+            return None;
+        }
+        let rest = near.split_off(*at - self.at);
+        *at = self.at + far;
+        let (removed, inserted) = if back { (String::new(), rest) } else { (rest, String::new()) };
+        Some(Edit { at: self.at + self.inserted.len() + len, removed, inserted })
+    }
+}
+
 struct Group {
     edits: Vec<Edit>,
     before: usize,
@@ -312,6 +337,52 @@ impl Editor {
         self.cursor = self.snap(kept);
         if let Some(group) = self.undo.last_mut() {
             group.after = self.cursor;
+        }
+    }
+
+    /// Put in something that wasn't typed here. The cursor and the selection stay on the same
+    /// text, and undo and redo work as if it had been there all along.
+    pub fn slip_in(&mut self, at: usize, with: &str) {
+        let len = with.len();
+        self.text.insert_str(at, with);
+        let after = |place: usize, at: usize| if place >= at { place + len } else { place };
+        let old = self.revision;
+        self.revision += 1;
+        if let Some((revision, place, _)) = &mut self.small
+            && *revision == old
+        {
+            (*revision, *place) = (self.revision, after(*place, at));
+        }
+        if let Some((revision, place)) = &mut self.point
+            && *revision == old
+        {
+            (*revision, *place) = (self.revision, after(*place, at));
+        }
+        self.cursor = after(self.cursor, at);
+        self.anchor = self.anchor.map(|a| after(a, at));
+
+        let mut then = at;
+        for group in self.undo.iter_mut().rev() {
+            group.after = after(group.after, then);
+            for i in (0..group.edits.len()).rev() {
+                if let Some(rest) = group.edits[i].make_room(&mut then, len, true) {
+                    group.edits.insert(i + 1, rest);
+                }
+            }
+            group.before = after(group.before, then);
+        }
+        let mut then = at;
+        for group in self.redo.iter_mut().rev() {
+            group.before = after(group.before, then);
+            let mut i = 0;
+            while i < group.edits.len() {
+                if let Some(rest) = group.edits[i].make_room(&mut then, len, false) {
+                    i += 1;
+                    group.edits.insert(i, rest);
+                }
+                i += 1;
+            }
+            group.after = after(group.after, then);
         }
     }
 
@@ -1183,12 +1254,23 @@ mod tests {
         let start = "# Título\n\n- [ ] één\n1. two ₂\n\ttab 🇳🇿 end\n";
         let mut e = Editor::new(start.into());
         let mut seed = 0x2545_f491_4f6c_dd1du64;
+        // Undo leaves alone anything that wasn't typed, which is what these letters are.
+        let typed = |text: &str| text.replace('Ω', "");
+        let mut slipped = 0;
         for _ in 0..20_000 {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             let n = (seed >> 8) as usize;
-            match seed % 28 {
+            match seed % 31 {
+                28.. => {
+                    let at = [n % (e.text().len() + 1), e.line_start(e.text().len()), e.cursor()][n % 3];
+                    let at = (0..=at).rev().find(|&at| e.text().is_char_boundary(at)).unwrap();
+                    let (before, selected) = (typed(&e.text()[..e.cursor()]), e.selected_text().map(typed));
+                    e.slip_in(at, ["Ω", "ΩΩΩ"][n % 2]);
+                    slipped += [1, 3][n % 2];
+                    assert_eq!((typed(&e.text()[..e.cursor()]), e.selected_text().map(typed)), (before, selected));
+                }
                 24.. => _ = e.type_small(['q', 'C', '2', 'a'][n % 4], [Script::Super, Script::Sub][n / 4 % 2], n.is_multiple_of(3)),
                 23 if !e.kept(e.cursor()).is_empty() => {
                     let kept = e.kept(e.cursor()).remove(0);
@@ -1222,7 +1304,30 @@ mod tests {
             }
             assert!(e.text().is_char_boundary(e.cursor()));
         }
+        while e.redo() {}
+        let end = e.text().to_owned();
         while e.undo() {}
-        assert_eq!(e.text(), start);
+        assert_eq!(typed(e.text()), start);
+        assert_eq!(e.text().matches('Ω').count(), slipped);
+        while e.redo() {}
+        assert_eq!(e.text(), end);
+    }
+
+    #[test]
+    fn what_was_not_typed_stays_out_of_undo() {
+        let mut e = Editor::new("one\n".into());
+        e.move_to(4, false);
+        for c in "two x^1".chars() {
+            e.type_char(c);
+        }
+        e.slip_in(4, "> heard\n\n");
+        // Typing carries on as if nothing had happened, even in the middle of a power.
+        e.type_char('2');
+        assert_eq!((e.text(), e.cursor()), ("one\n> heard\n\ntwo x¹²", e.text().len()));
+        while e.undo() {}
+        assert_eq!((e.text(), e.cursor()), ("one\n> heard\n\n", e.text().len()));
+        e.slip_in(11, " more");
+        while e.redo() {}
+        assert_eq!((e.text(), e.cursor()), ("one\n> heard more\n\ntwo x¹²", e.text().len()));
     }
 }

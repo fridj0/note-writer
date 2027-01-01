@@ -25,11 +25,20 @@ const FONTS: &[(u32, &[u8])] = &[
 /// Rows of text to aim for when choosing a font size.
 const ROWS: u32 = 42;
 const BLANK_AFTER_MINUTES: u32 = 10;
+/// How long until the screen goes off, in seconds, with 0 for never.
+const BLANK_NOW: &str = "/sys/module/kernel/parameters/consoleblank";
 
 pub struct Console {
     dir: PathBuf,
     size: usize,
     font_changed: bool,
+    /// Minutes until the screen went off before nw started, with 0 for never.
+    blank_before: u32,
+}
+
+/// How long until the screen goes off while nw is open: a shorter time that was already set is kept.
+fn blank_minutes(before: u32) -> u32 {
+    if before == 0 { BLANK_AFTER_MINUTES } else { before.min(BLANK_AFTER_MINUTES) }
 }
 
 /// Whether we are running directly on a Linux text console.
@@ -64,12 +73,13 @@ impl Console {
             dir,
             size: chosen.unwrap_or_else(|| best_size(screen_height().unwrap_or(1080))),
             font_changed: false,
+            blank_before: fs::read_to_string(BLANK_NOW).ok().and_then(|s| s.trim().parse::<u32>().ok()).map_or(0, |s| s.div_ceil(60)),
         };
         let mut setup = colors(theme);
         // A software cursor of no size: nw draws its own, and this stops the kernel
         // waking up several times a second to blink one.
         setup += "\x1b[?17;0;0c";
-        setup += &format!("\x1b[9;{BLANK_AFTER_MINUTES}]");
+        setup += &format!("\x1b[9;{}]", blank_minutes(console.blank_before));
         print(&setup);
 
         let _ = fs::create_dir_all(&console.dir);
@@ -112,8 +122,8 @@ impl Drop for Console {
             setfont(&[self.dir.join("before.psf")]);
         }
         let _ = fs::remove_dir_all(&self.dir);
-        // Default colours, cursor and blanking, then a clear screen.
-        print("\x1b]R\x1b[?0c\x1b[?25h\x1b[9;0]\x1b[0m\x1b[2J\x1b[H");
+        // Default colours and cursor, blanking as it was, then a clear screen.
+        print(&format!("\x1b]R\x1b[?0c\x1b[?25h\x1b[9;{}]\x1b[0m\x1b[2J\x1b[H", self.blank_before));
     }
 }
 
@@ -234,6 +244,11 @@ mod tests {
         assert_eq!(size(1200), 28);
         assert_eq!(size(2160), 32);
         assert_eq!(size(480), 16);
+    }
+
+    #[test]
+    fn keeps_a_shorter_time_until_the_screen_goes_off() {
+        assert_eq!([0, 5, 10, 30].map(blank_minutes), [10, 5, 10, 10]);
     }
 
     #[test]

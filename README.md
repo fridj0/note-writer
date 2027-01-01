@@ -9,6 +9,7 @@ It's made for Arch Linux on a 64-bit PC, and hasn't been tried on anything else.
 
 1. Build it with `./make-dist.sh`. This needs Rust and its `x86_64-unknown-linux-musl` target:
    `sudo pacman -S rust rust-musl`, or `rustup target add x86_64-unknown-linux-musl`.
+   [Writing down what's said](#writing-down-whats-said) also needs `alsa-lib`, `gcc` and `pkgconf`.
 2. That puts everything in a folder called `dist`. If it's for another computer, copy the
    folder there.
 3. In that folder, run `bash install.sh`. It copies `nw` to `~/.local/bin` and tells you
@@ -120,6 +121,28 @@ writing. It keeps running in the meantime. F11 gives it the whole screen, and `e
 Full-screen programs work, such as `vim`, `htop` and [opencode](https://opencode.ai). On a screen
 that's too small for both, the shell and the note take turns.
 
+### Writing down what's said
+
+Ctrl+L turns on the microphone and writes what it hears into the open note, and Ctrl+L again turns it
+off. The corner at the top says `• Listening` while it's on.
+
+- **Before the first time,** run `nw-get-speech` in the shell (F12). It downloads the 460 MB of files
+  that turn speech into text. Only English works.
+- **What's heard looks like a quote,** with the time every five minutes, so it's easy to tell from what
+  you typed. Keep typing on the last line as it goes. What's heard goes above that line, and what you
+  finish stays next to what was being said at the time. Undo never touches what was heard.
+- **Words take a few seconds to appear.** It waits for a pause, then works out the whole sentence at
+  once. Anything said while it's still loading is written down too.
+- **It stays with the note it started in,** even if you open another one.
+- **Nothing leaves your computer,** and no sound is kept, only the words. Names and unusual terms are
+  the most likely to be wrong.
+- **It turns itself off** after 20 minutes without a word, or when the computer sleeps. Quitting and
+  shutting down wait for the last sentence.
+
+The listening is done by a separate program, `nw-listen`, which only runs while it's on. When it's off
+it uses no memory, processor time or battery. Loading it can start a laptop's fans, and they may keep
+turning for a minute or two after you stop.
+
 ### Other things
 
 To copy some text, choose Edit > Start selecting text, move with the arrows, and press Enter.
@@ -137,6 +160,11 @@ the whole laptop is using, updated once a minute. The time is based on the last 
 changes with what you do. A `+` means it is plugged in.
 
 F7 and F8 make the screen dimmer and brighter, and F5 turns Wi-Fi on or off.
+
+Some Wi-Fi, such as a school's, shows a page of terms to agree to before it lets you online. F10
+agrees to them without a browser, and so does `nw --agree` in a shell. It needs `curl`. It sends
+nothing if the page wants a password or the button to agree isn't clear. If it doesn't work,
+what the page said is kept in `~/.local/state/nw/wifi-page.txt`.
 
 The box you are in has a brighter edge. Its edges say which note is open, whether it is
 saved, how long it is, and the time. Screens smaller than 70 by 16 characters leave the boxes out.
@@ -205,3 +233,8 @@ Then run `fastfetch`. It looks for notes in `~/Notes`, which you can change in `
 
 The fonts in `assets/fonts` are based on Terminus, with added subscripts and superscripts,
 and are under the SIL Open Font License (`assets/fonts/OFL.txt`).
+
+`nw-listen` contains [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache License 2.0). The files
+that `nw-get-speech` downloads are [Parakeet TDT 0.6b v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2)
+by NVIDIA (CC BY 4.0), converted by the makers of sherpa-onnx, and
+[Silero VAD](https://github.com/snakers4/silero-vad) (MIT License).

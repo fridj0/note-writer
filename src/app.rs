@@ -20,6 +20,7 @@ use crate::console::Console;
 use crate::editor::{Editor, LineKind, find_all};
 use crate::calc::{self, Answer, Calc};
 use crate::eggs;
+use crate::hear::{self, Heard, Listener, Scribe};
 use crate::known;
 use crate::letters;
 use crate::library::{Corpus, Library, Note, fuzzy, split_date};
@@ -31,7 +32,7 @@ use crate::store::{Document, write_atomic};
 use crate::system::Battery;
 use crate::theme::{THEMES, Theme};
 use crate::view::View;
-use crate::{sync, system, ui, usb};
+use crate::{portal, sync, system, ui, usb};
 
 /// Save this long after typing stops.
 const SAVE_AFTER: Duration = Duration::from_secs(2);
@@ -49,8 +50,10 @@ pub enum Event {
     Term(TermEvent),
     /// Background work finished, with something to say.
     Job(Result<String, String>),
-    /// What the line being typed comes to, if anything, and the revision and cursor it was for.
-    Glance((u64, usize), Option<Answer>),
+    /// What the line being typed comes to, if anything.
+    Glance(Option<Answer>),
+    /// Something from the listener with this number.
+    Heard(u64, Heard),
     /// Something happened in the shell.
     Shell(Told),
     /// The system asked us to stop.
@@ -92,6 +95,7 @@ pub enum Command {
     Theme,
     Folder,
     Save,
+    Listen,
     Rename,
     Move,
     NewClass,
@@ -103,6 +107,7 @@ pub enum Command {
     Dimmer,
     Brighter,
     Wifi,
+    Agree,
     Sleep,
     PowerOff,
     Menu,
@@ -119,6 +124,7 @@ pub const MENUS: &[(&str, &[MenuItem])] = &[
         (Command::OpenNote, "Open a note", "Ctrl+O"),
         (Command::SearchAll, "Search all notes", "Ctrl+G"),
         (Command::Save, "Save now", "Ctrl+S"),
+        (Command::Listen, "Write down what's said, or stop", "Ctrl+L"),
         (Command::Rename, "Rename", "Ctrl+R"),
         (Command::Move, "Move to another class", ""),
         (Command::Trash, "Move to the trash", ""),
@@ -171,6 +177,7 @@ pub const MENUS: &[(&str, &[MenuItem])] = &[
         (Command::Brighter, "Brighter screen", "F8"),
         (Command::Dimmer, "Dimmer screen", "F7"),
         (Command::Wifi, "Turn Wi-Fi on or off", "F5"),
+        (Command::Agree, "Agree to the Wi-Fi's terms", "F10"),
         (Command::Sleep, "Sleep", ""),
         (Command::PowerOff, "Shut down", ""),
     ]),
@@ -337,6 +344,30 @@ impl Sum {
     }
 }
 
+/// Writing down what's being said.
+struct Hearing {
+    listener: Listener,
+    number: u64,
+    /// The note it goes in, which doesn't have to be the open one.
+    note: PathBuf,
+    scribe: Scribe,
+    ready: bool,
+    /// It's only working out the last of what was said.
+    stopping: bool,
+    /// What to say once it's over.
+    outcome: Option<Message>,
+    /// What to do once it's over.
+    then: Option<Then>,
+}
+
+/// Something that waits for the last of what was heard.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Then {
+    Quit,
+    PowerOff,
+    Sleep,
+}
+
 pub struct Message {
     pub text: String,
     pub error: bool,
@@ -372,13 +403,19 @@ pub struct App {
     program: Option<Program>,
     /// When to see whether something in the shell changed the open note.
     look_at: Option<Instant>,
+    hearing: Option<Hearing>,
+    /// How many times it has listened.
+    heard: u64,
+    /// What to listen with instead of nw-listen.
+    ear: Option<Program>,
     /// How big the screen was when it was last drawn.
     pub screen: Rect,
     pub message: Option<Message>,
     sum: Option<Sum>,
     /// When to work out what's being typed.
     glance_at: Option<Instant>,
-    glancing: bool,
+    /// The revision and cursor position being worked on.
+    glancing: Option<(u64, usize)>,
     pub settings: Settings,
     /// Draw everything again, because the console's colours changed.
     pub repaint: bool,
@@ -498,6 +535,9 @@ impl App {
             shell_title: String::new(),
             program: None,
             look_at: None,
+            hearing: None,
+            heard: 0,
+            ear: None,
             screen: Rect::default(),
             message: None,
             center: true,
@@ -507,7 +547,7 @@ impl App {
             font: state.font,
             sum: None,
             glance_at: None,
-            glancing: false,
+            glancing: None,
             settings,
             repaint: false,
             first_change: None,
@@ -649,7 +689,7 @@ impl App {
             let ms = u64::from(now.second()) * 1000 + u64::from(now.timestamp_subsec_millis());
             Duration::from_millis(60_050 - ms.min(60_000))
         });
-        let glance = self.glance_at.filter(|_| !self.glancing).map(|d| d.saturating_duration_since(Instant::now()));
+        let glance = self.glance_at.filter(|_| self.glancing.is_none()).map(|d| d.saturating_duration_since(Instant::now()));
         let look = self.look_at.map(|d| d.saturating_duration_since(Instant::now()));
         save.into_iter().chain(clock).chain(glance).chain(look).min()
     }
@@ -662,7 +702,7 @@ impl App {
         if self.save_due().is_some_and(|d| d <= Instant::now()) {
             self.save();
         }
-        if !self.glancing && self.glance_at.is_some_and(|d| d <= Instant::now()) {
+        if self.glancing.is_none() && self.glance_at.is_some_and(|d| d <= Instant::now()) {
             self.glance_at = None;
             self.glance();
         }
@@ -704,18 +744,18 @@ impl App {
     fn glance(&mut self) {
         let Some((above, line)) = self.typing().filter(|_| self.sum.is_none()) else { return };
         let (above, line) = (above.to_owned(), line.to_owned());
-        let (calc, here, jobs) = (self.calc(), self.here(), self.jobs.clone());
-        self.glancing = true;
+        let (calc, jobs) = (self.calc(), self.jobs.clone());
+        self.glancing = Some(self.here());
         thread::spawn(move || {
             // Whatever goes wrong in there, nw has to hear that it's over.
             let answer = catch_unwind(AssertUnwindSafe(|| calc.glance(&line, &above))).ok().flatten();
-            let _ = jobs.send(Event::Glance(here, answer));
+            let _ = jobs.send(Event::Glance(answer));
         });
     }
 
-    fn glanced(&mut self, at: (u64, usize), answer: Option<Answer>) {
-        self.glancing = false;
-        let Some(answer) = answer.filter(|_| at == self.here() && self.sum.is_none() && self.settings.grey) else { return };
+    fn glanced(&mut self, answer: Option<Answer>) {
+        let Some(at) = self.glancing.take().filter(|at| *at == self.here()) else { return };
+        let Some(answer) = answer.filter(|_| self.sum.is_none() && self.settings.grey) else { return };
         let spaced = self.ed.text()[..at.1].ends_with(' ');
         let text = format!(" {}", answer.shown());
         self.sum = Some(Sum { at, answer: Some(answer), asked: false, text, spaced });
@@ -781,6 +821,11 @@ impl App {
         let sum = calc::find(line).filter(|sum| known::zero_over_zero(sum))?;
         let before = line.trim_end().strip_suffix(sum)?;
         Some(start + before.len()..at)
+    }
+
+    /// Whether ending now would interrupt something.
+    fn in_use(&self) -> bool {
+        self.running().is_some() || self.hearing.is_some()
     }
 
     /// What 0/0 does: "crash", but only once the note is safely saved. It takes what was
@@ -894,17 +939,183 @@ impl App {
                     let text = format!("“{name}” is still running in the shell. Quit anyway?");
                     self.ask(Question::Quit, "Quit", text, "Quit");
                 }
-                None => {
-                    self.save_state();
-                    self.done = true;
-                }
+                None => self.leave(Then::Quit),
             }
         } else {
-            self.quit_anyway = true;
-            if let Some(m) = &mut self.message {
-                m.text += ". Press Ctrl+Q again to quit without saving";
+            self.warn_before_quitting();
+        }
+    }
+
+    fn warn_before_quitting(&mut self) {
+        self.quit_anyway = true;
+        if let Some(m) = &mut self.message {
+            m.text += ". Press Ctrl+Q again to quit without saving";
+        }
+    }
+
+    /// Save and go, once everything that has been said is written down. Asking twice doesn't wait.
+    fn leave(&mut self, then: Then) {
+        if let Some(hearing) = &mut self.hearing
+            && hearing.then != Some(then)
+        {
+            hearing.then = Some(then);
+            hearing.stopping = true;
+            hearing.listener.stop();
+            self.say("Writing down the last of what was said first. Do that again to not wait");
+            return;
+        }
+        self.hearing = None;
+        if !self.save() && !(then == Then::Quit && self.quit_anyway) {
+            if then == Then::Quit {
+                self.warn_before_quitting();
+            }
+            return;
+        }
+        let problem = match then {
+            Then::Quit => {
+                self.save_state();
+                self.done = true;
+                return;
+            }
+            Then::PowerOff => {
+                self.save_state();
+                system::power_off().err().map(|e| format!("Couldn't shut down: {e}"))
+            }
+            Then::Sleep => system::suspend().err().map(|e| format!("Couldn't sleep: {e}")),
+        };
+        if let Some(problem) = problem {
+            self.complain(problem);
+        }
+    }
+
+    // --- listening ---
+
+    /// What to show while it's listening, and whether it can be relied on yet.
+    pub fn listening(&self) -> Option<(&'static str, bool)> {
+        self.hearing.as_ref().map(|h| match h {
+            Hearing { stopping: true, .. } => ("• Finishing", false),
+            Hearing { ready: false, .. } => ("• Loading", false),
+            _ if h.note != self.doc.path => ("• Listening for another note", true),
+            _ => ("• Listening", true),
+        })
+    }
+
+    /// Start writing down what's said, or stop. Asking again while it's stopping doesn't wait.
+    fn listen(&mut self) {
+        if let Some(mut hearing) = self.hearing.take() {
+            if !hearing.stopping {
+                hearing.stopping = true;
+                hearing.listener.stop();
+                self.say("The microphone is off. Writing down the last of what was said…");
+                self.hearing = Some(hearing);
+            } else if let Some(then) = hearing.then {
+                self.leave(then);
+            } else {
+                self.say("Stopped listening");
+            }
+            return;
+        }
+        let program = self.ear.clone().map_or_else(|| hear::program(&self.settings.home), Ok);
+        let program = match program {
+            Ok(program) => program,
+            Err(problem) => return self.complain(problem),
+        };
+        self.heard += 1;
+        match Listener::start(program, &self.ear_log(), self.heard, self.jobs.clone()) {
+            Ok(listener) => {
+                self.sum = None;
+                hear::get_ready(&mut self.ed);
+                self.hearing = Some(Hearing {
+                    listener,
+                    number: self.heard,
+                    note: self.doc.path.clone(),
+                    scribe: Scribe::default(),
+                    ready: false,
+                    stopping: false,
+                    outcome: None,
+                    then: None,
+                });
+                self.say("Listening. Words appear after a few seconds, and Ctrl+L stops");
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.complain("Couldn't start listening: nw-listen isn't installed");
+            }
+            Err(e) => self.complain(format!("Couldn't start listening: {e}")),
+        }
+    }
+
+    /// Where the listener's own complaints go.
+    fn ear_log(&self) -> PathBuf {
+        self.state_file.with_file_name("listening.txt")
+    }
+
+    fn heard(&mut self, number: u64, heard: Heard) {
+        // Anything else is from one that was told to go at once.
+        let Some(hearing) = self.hearing.as_mut().filter(|h| h.number == number) else { return };
+        match heard {
+            Heard::Ready => hearing.ready = true,
+            Heard::Words(pause, words) => self.write_down(pause, &words),
+            Heard::Stopping(text) => {
+                hearing.stopping = true;
+                hearing.outcome = Some(Message { text, error: false });
+            }
+            Heard::Failed(text) => hearing.outcome = Some(Message { text, error: true }),
+            Heard::Gone(fine) => {
+                let (outcome, then) = (hearing.outcome.take(), hearing.then);
+                self.hearing = None;
+                self.message = Some(outcome.unwrap_or_else(|| match fine {
+                    true => Message { text: "Stopped listening".into(), error: false },
+                    false => {
+                        let text = format!("Listening stopped by mistake. {} may say why", place(&self.ear_log()));
+                        Message { text, error: true }
+                    }
+                }));
+                if let Some(then) = then {
+                    self.leave(then);
+                }
             }
         }
+    }
+
+    fn write_down(&mut self, pause: f32, words: &str) {
+        let before = self.here();
+        let Some(hearing) = &mut self.hearing else { return };
+        let time = Local::now().format("%H:%M").to_string();
+        if hearing.note != self.doc.path {
+            let (note, cursors) = (&hearing.note, &mut self.cursors);
+            let scribe = &mut hearing.scribe;
+            let written = Document::open(note).and_then(|(mut doc, text)| {
+                let mut ed = Editor::new(text);
+                ed.move_to(cursors.get(note).copied().unwrap_or(0), false);
+                scribe.write(&mut ed, pause, words, &time);
+                cursors.insert(note.clone(), ed.cursor());
+                doc.save(ed.text())
+            });
+            if let Err(e) = written {
+                self.complain(format!("Couldn't write down what was said: {e}"));
+            }
+            return;
+        }
+        // Whatever is going on where the cursor is carries on.
+        let put = hearing.scribe.write(&mut self.ed, pause, words, &time);
+        let here = self.here();
+        if let Some(sum) = self.sum.as_mut().filter(|s| s.at == before) {
+            sum.at = here;
+        }
+        if self.glancing == Some(before) {
+            self.glancing = Some(here);
+        }
+        if self.script_from == before.0 {
+            self.script_from = here.0;
+        }
+        if let Some(Popup::Find(f)) = &mut self.popup {
+            let hit = f.hits.get(f.at).map(|h| h.start);
+            let after = |at: usize| if at >= put.start { at + put.len() } else { at };
+            f.from = after(f.from);
+            f.hits = find_all(self.ed.text(), &f.query);
+            f.at = hit.and_then(|hit| f.hits.iter().position(|h| h.start >= after(hit))).unwrap_or(0);
+        }
+        self.changed();
     }
 
     // --- the shell ---
@@ -1026,7 +1237,8 @@ impl App {
                 self.side_at = self.side_at.min(self.side_rows().len().saturating_sub(1));
                 self.reload();
             }
-            Event::Glance(at, answer) => self.glanced(at, answer),
+            Event::Glance(answer) => self.glanced(answer),
+            Event::Heard(number, heard) => self.heard(number, heard),
             Event::Shell(told) => self.told(told),
             Event::Stop => {
                 self.save();
@@ -1049,6 +1261,11 @@ impl App {
 
     fn edited(&mut self) {
         self.view.forget_column();
+        self.changed();
+    }
+
+    /// The text isn't what it was, so it needs saving.
+    fn changed(&mut self) {
         if self.dirty() {
             let now = Instant::now();
             self.last_change = now;
@@ -1176,8 +1393,8 @@ impl App {
                         if c == '=' {
                             // Only when it's typed: erasing back to it shouldn't do this again.
                             match self.typed_zero_over_zero() {
-                                // A joke isn't worth stopping what someone is running.
-                                Some(typed) if self.running().is_none() => self.crash(Some(typed)),
+                                // A joke isn't worth stopping what someone is running or hearing.
+                                Some(typed) if !self.in_use() => self.crash(Some(typed)),
                                 _ => self.work_out_line(),
                             }
                         } else if answered && let Some(sum) = &mut self.sum {
@@ -1264,7 +1481,7 @@ impl App {
                 self.ed.insert_str(&answer.after(&ask.input));
                 return self.edited();
             }
-            if known::zero_over_zero(&ask.input) && self.running().is_none() {
+            if known::zero_over_zero(&ask.input) && !self.in_use() {
                 self.crash(None);
             }
             match self.calc().work_out(&ask.input, self.ed.text()) {
@@ -1350,7 +1567,7 @@ impl App {
     pub fn run(&mut self, command: Command) {
         let before = self.ed.revision();
         // Anything else works on the open note, so show it.
-        self.home &= works_from_home(command);
+        self.home &= works_from_home(command) || command == Command::Listen && self.hearing.is_some();
         match command {
             Command::NewNote => {
                 let class = self.current_class();
@@ -1464,6 +1681,7 @@ impl App {
             Command::Paste => self.ed.paste(),
             Command::SelectAll => self.ed.select_all(),
             Command::Mark => self.ed.toggle_mark(),
+            Command::Listen => self.listen(),
             Command::Save => {
                 if self.save() && self.message.is_none() {
                     self.say(match self.doc.path.exists() {
@@ -1540,13 +1758,11 @@ impl App {
                 }
             }
             Command::Wifi => self.start_job("Switching Wi-Fi…", system::toggle_wifi),
-            Command::Sleep => {
-                if self.save()
-                    && let Err(e) = system::suspend()
-                {
-                    self.complain(format!("Couldn't sleep: {e}"));
-                }
+            Command::Agree => {
+                let folder = self.state_file.parent().map(Path::to_path_buf).unwrap_or_default();
+                self.start_job("Agreeing to the Wi-Fi's terms…", move || portal::agree(&folder));
             }
+            Command::Sleep => self.leave(Then::Sleep),
             Command::PowerOff => {
                 self.ask(Question::PowerOff, "Shut down", "Save and shut down the laptop?", "Shut down");
             }
@@ -1682,6 +1898,9 @@ impl App {
         if let Some(cursor) = self.cursors.remove(from) {
             self.cursors.insert(to.clone(), cursor);
         }
+        if let Some(hearing) = self.hearing.as_mut().filter(|h| h.note == from) {
+            hearing.note = to.clone();
+        }
         let (class, title) = self.library.name_of(&to);
         self.open_classes.insert(class.clone());
         self.library.refresh();
@@ -1729,6 +1948,8 @@ impl App {
                 if path.exists() {
                     self.library.trash(path)?;
                 }
+                // Anything more that's said would bring it back.
+                self.hearing.take_if(|h| h.note == *path);
                 self.library.refresh();
                 if current {
                     let class = self.library.name_of(path).0;
@@ -1751,18 +1972,8 @@ impl App {
                 self.library.refresh();
                 self.side_at = self.side_at.saturating_sub(1);
             }
-            Question::Quit => {
-                self.save_state();
-                self.done = true;
-            }
-            Question::PowerOff => {
-                if self.save() {
-                    self.save_state();
-                    if let Err(e) = system::power_off() {
-                        self.complain(format!("Couldn't shut down: {e}"));
-                    }
-                }
-            }
+            Question::Quit => self.leave(Then::Quit),
+            Question::PowerOff => self.leave(Then::PowerOff),
         }
         Ok(())
     }
@@ -2064,7 +2275,7 @@ fn edit_line(text: &mut String, key: KeyEvent) -> bool {
 fn works_from_home(command: Command) -> bool {
     use Command::*;
     matches!(command, NewNote | OpenNote | SearchAll | NewClass | Theme | Digits | Order | GreyAnswers | Folder | Save | Sync | Usb | Smaller | Bigger
-        | Dimmer | Brighter | Wifi | Sleep | PowerOff | Shell | WholeShell | HideShell | Menu | Home | Quit)
+        | Dimmer | Brighter | Wifi | Agree | Sleep | PowerOff | Shell | WholeShell | HideShell | Menu | Home | Quit)
 }
 
 fn shortcut(key: KeyEvent) -> Option<Command> {
@@ -2080,6 +2291,7 @@ fn shortcut(key: KeyEvent) -> Option<Command> {
         KeyCode::F(7) => Command::Dimmer,
         KeyCode::F(8) => Command::Brighter,
         KeyCode::F(9) => Command::Usb,
+        KeyCode::F(10) => Command::Agree,
         KeyCode::F(11) => Command::WholeShell,
         KeyCode::F(12) => Command::Shell,
         KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
@@ -2092,6 +2304,7 @@ fn shortcut(key: KeyEvent) -> Option<Command> {
             'f' => Command::Find,
             'g' => Command::SearchAll,
             'k' => Command::Calculator,
+            'l' => Command::Listen,
             'n' => Command::NewNote,
             'o' => Command::OpenNote,
             'p' => Command::Menu,
@@ -2148,6 +2361,8 @@ mod tests {
         let mut desk = Desk { app, screen, root, jobs, _dir: dir };
         // Tests shouldn't start whatever shell this machine has, with all its settings.
         desk.run_in_shell("exec cat");
+        // Nor listen to what's going on around it.
+        desk.hear("exec cat > /dev/null");
         desk.draw();
         desk
     }
@@ -2200,6 +2415,10 @@ mod tests {
 
         fn run_in_shell(&mut self, script: &str) {
             self.app.program = Some(("sh".into(), vec!["-c".into(), script.into()]));
+        }
+
+        fn hear(&mut self, script: &str) {
+            self.app.ear = Some(("sh".into(), vec!["-c".into(), script.into()]));
         }
 
         /// Draw until the screen has `text` on it.
@@ -2940,7 +3159,7 @@ mod tests {
         d.keys("5 + 3");
         d.app.glance_at = Some(Instant::now());
         d.app.tick();
-        assert!(d.app.glancing);
+        assert!(d.app.glancing.is_some());
         // Typed on before it was ready: the next look waits for this one.
         d.keys("0");
         d.app.glance_at = Some(Instant::now());
@@ -3372,6 +3591,182 @@ mod tests {
         assert!(d.app.done);
     }
 
+    /// Hears everything in one go, and one more thing when told to stop.
+    const TALK: &str = "echo ready; echo 'text 0.5 Cells divide.'; echo 'text 1.0 Any questions?';
+        read stop; echo 'text 1.0 Good.'; cat > /dev/null";
+
+    /// The note without the time it was heard.
+    fn heard(text: &str) -> String {
+        let Some((before, after)) = text.split_once(" · ") else { return text.to_owned() };
+        assert!(before.ends_with(|c: char| c.is_ascii_digit()) && before.as_bytes()[before.len() - 3] == b':');
+        before[..before.len() - 5].to_owned() + after
+    }
+
+    #[test]
+    fn writes_down_what_is_said() {
+        let mut d = desk(&[("n.md", "# Cells\n")]);
+        d.hear(&TALK.replace("; cat > /dev/null", ""));
+        d.keys("^on<Enter><Down>");
+        assert!(!d.draw().contains("Listening"));
+        d.keys("^l");
+        assert!(d.draw().contains("• Loading"));
+        d.until("Any questions?");
+        assert_eq!(heard(d.app.ed.text()), "# Cells\n\n> Cells divide. Any questions?\n\n");
+        let screen = d.draw();
+        assert!(screen.lines().next().unwrap().contains("• Listening"), "{screen}");
+        // Typing goes below it, and undo only takes back what was typed.
+        d.keys("ok 12/4");
+        d.keys("^l");
+        assert!(d.draw().contains("• Finishing"));
+        let screen = d.until("Stopped listening");
+        assert!(!screen.contains("• Finishing"), "{screen}");
+        assert_eq!(heard(d.app.ed.text()), "# Cells\n\n> Cells divide. Any questions? Good.\n\nok 12/4");
+        d.keys("^z^z^z^z^z^z^z^s");
+        assert_eq!(heard(&d.read("n.md")), "# Cells\n\n> Cells divide. Any questions? Good.\n\n");
+    }
+
+    #[test]
+    fn hearing_something_does_not_get_in_the_way() {
+        let mut d = desk(&[("n.md", "a 1\n\na 2\n")]);
+        d.keys("^on<Enter>^l");
+        let say = |d: &mut Desk, words: &str| d.app.handle(Event::Heard(1, Heard::Words(0.5, words.into())));
+        // The answer to a sum stays there to use.
+        for _ in 0..3 {
+            d.keys("<Down>");
+        }
+        d.keys("12/4=");
+        say(&mut d, "One.");
+        assert!(d.draw().contains("Add to note"));
+        d.keys("<Tab>");
+        assert!(d.app.ed.text().ends_with(" · One.\n\n12/4=3"));
+        // So does one being worked out.
+        d.keys("<Enter>20/4");
+        d.app.glance_at = None;
+        d.app.glance();
+        say(&mut d, "Two.");
+        d.wait_for("the answer", |app, _| app.grey() == Some(" = 5"));
+        // Small letters stay small, and searching stays on what it found.
+        d.keys("<Enter>x^u");
+        say(&mut d, "Three.");
+        d.keys("2");
+        assert!(d.app.ed.text().ends_with("x²"), "{}", d.app.ed.text());
+        d.keys("<Enter>^fa <Enter>");
+        let at = |d: &Desk| d.app.ed.text()[..d.app.ed.cursor()].to_owned();
+        let found = at(&d);
+        say(&mut d, "A a a.");
+        assert!(d.draw().contains("2 of 4") && at(&d) == found, "{}", d.draw());
+        // Anything from one that has been stopped is ignored.
+        let text = d.app.ed.text().to_owned();
+        d.app.handle(Event::Heard(7, Heard::Words(0.5, "Old.".into())));
+        d.app.handle(Event::Heard(7, Heard::Gone(true)));
+        assert!(d.app.ed.text() == text && d.app.hearing.is_some());
+    }
+
+    #[test]
+    fn keeps_listening_for_the_note_it_started_in() {
+        let mut d = desk(&[("Bio/cells.md", "cells"), ("Chem/acids.md", "acids")]);
+        d.keys("^ocells<Enter><End>^l^oacids<Enter>");
+        let say = |d: &mut Desk, words: &str| d.app.handle(Event::Heard(1, Heard::Words(0.5, words.into())));
+        d.app.handle(Event::Heard(1, Heard::Ready));
+        say(&mut d, "One.");
+        assert!(d.draw().contains("• Listening for another note"));
+        assert_eq!((d.app.ed.text(), heard(&d.read("Bio/cells.md"))), ("acids", "cells\n\n> One.\n\n".into()));
+        // It follows the note when that's renamed.
+        let from = d.root.join("Bio/cells.md");
+        d.app.relocate(&from, "Bio", "mitosis").unwrap();
+        say(&mut d, "Two.");
+        d.keys("^omitosis<Enter>");
+        assert_eq!(heard(d.app.ed.text()), "cells\n\n> One. Two.\n\n");
+        // The cursor is still below it all.
+        d.keys("hi");
+        say(&mut d, "Three.");
+        assert_eq!(heard(d.app.ed.text()), "cells\n\n> One. Two. Three.\n\nhi");
+        // It stays on from the home screen, and stopping it doesn't leave there.
+        d.keys("<F2>");
+        assert!(d.draw().contains("• Listening"));
+        d.keys("^l");
+        assert!(d.app.home && d.draw().contains("• Finishing"));
+        d.keys("^l");
+        assert!(d.app.home && d.app.hearing.is_none() && !d.draw().contains("• Finishing"));
+        // The trash stops it.
+        d.keys("<Enter>^l");
+        assert!(d.app.hearing.is_some());
+        d.app.run(Command::Trash);
+        d.keys("<Enter>");
+        assert!(d.app.hearing.is_none() && d.app.message.as_ref().is_some_and(|m| m.text.contains("trash")));
+    }
+
+    #[test]
+    fn quitting_waits_for_the_last_words() {
+        let mut d = desk(&[("n.md", "")]);
+        d.hear(&TALK.replace("; cat > /dev/null", ""));
+        d.keys("^on<Enter>^l");
+        d.until("Any questions?");
+        // The 0/0 joke doesn't cut it off.
+        d.keys("0/0=");
+        assert!(!d.app.done);
+        d.keys("^q");
+        assert!(!d.app.done && d.draw().contains("Writing down the last of what was said"));
+        let end = Instant::now() + Duration::from_secs(20);
+        while !d.app.done {
+            let event = d.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap();
+            d.app.handle(event);
+        }
+        assert_eq!(heard(&d.read("n.md")), "> Cells divide. Any questions? Good.\n\n0/0=");
+
+        // Unless it's asked twice.
+        let mut d = desk(&[("n.md", "")]);
+        d.keys("^on<Enter>^l^q");
+        assert!(!d.app.done);
+        d.keys("^q");
+        assert!(d.app.done && d.app.hearing.is_none());
+        // Sleeping and shutting down wait as well.
+        for then in [Then::Sleep, Then::PowerOff] {
+            let mut d = desk(&[("n.md", "")]);
+            d.keys("^l");
+            d.app.leave(then);
+            assert!(d.app.hearing.as_ref().is_some_and(|h| h.stopping && h.then == Some(then)));
+        }
+    }
+
+    #[test]
+    fn says_why_it_cannot_listen() {
+        let mut d = desk(&[("n.md", "")]);
+        for (script, says) in [
+            ("echo error No microphone found; exit 1", "No microphone found"),
+            ("echo end Stopped for a reason", "Stopped for a reason"),
+            ("echo what went wrong >&2; exit 3", "Listening stopped by mistake"),
+        ] {
+            d.hear(script);
+            d.keys("^l");
+            d.until(says);
+            assert!(d.app.hearing.is_none());
+        }
+        assert_eq!(fs::read_to_string(d.app.ear_log()).unwrap(), "what went wrong\n");
+        d.app.ear = Some(("/no/such/program".into(), Vec::new()));
+        d.keys("^l");
+        assert!(d.draw().contains("nw-listen isn't installed"));
+    }
+
+    #[test]
+    fn listening_shows_everywhere() {
+        let mut d = desk(&[("n.md", "words")]);
+        d.keys("^l");
+        d.app.handle(Event::Heard(1, Heard::Ready));
+        for (width, height) in [(160, 45), (110, 30), (80, 24), (50, 12), (40, 7), (20, 4)] {
+            d.screen = Terminal::new(TestBackend::new(width, height)).unwrap();
+            for keys in ["", "<F2>", "^e", "<Down>", "^e", "<F11>", "<F11>", "<F12>", "<Esc>", "<Esc>", "^f", "<Esc>"] {
+                d.keys(keys);
+                let screen = d.draw();
+                assert!(screen.contains("• Listening"), "{keys} at {width} by {height}:\n{screen}");
+            }
+            // It never wakes anything by itself.
+            d.keys("^e");
+            assert_eq!(d.app.sleep_for(), None);
+            d.keys("^e");
+        }
+    }
+
     #[test]
     fn a_shell_that_cannot_start() {
         let mut d = desk(&[]);
@@ -3446,6 +3841,7 @@ mod tests {
             (seed % n as u64) as usize
         };
         let mut d = desk(&[("a/one.md", "# one\n- [ ] x\n"), ("b/two.md", "two\n\ntwo"), ("three.md", "")]);
+        d.hear("echo ready; for n in 1 2 3 4; do echo text $n one.; echo text 9 漢 two; done; read x; echo text 0.1 end");
         let plain = [
             KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right, KeyCode::Home, KeyCode::End,
             KeyCode::PageUp, KeyCode::PageDown, KeyCode::Enter, KeyCode::Esc, KeyCode::Tab, KeyCode::BackTab,
@@ -3456,7 +3852,7 @@ mod tests {
                 0..=3 => (plain[next(plain.len())], KeyModifiers::NONE),
                 4 => (plain[next(8)], KeyModifiers::SHIFT),
                 5 | 6 => {
-                    let c = b"abcdefghjmnoprstuvwxyz "[next(23)] as char;
+                    let c = b"abcdefghjlmnoprstuvwxyz "[next(24)] as char;
                     (KeyCode::Char(c), KeyModifiers::CONTROL)
                 }
                 _ => {
@@ -3467,7 +3863,7 @@ mod tests {
             // Leave the machine itself alone: no sleeping, shutting down or real jobs.
             if let Some(Popup::Menu(m)) = &d.app.popup
                 && matches!(MENUS[m.menu].1[m.item].0, Command::Sleep | Command::PowerOff | Command::Sync
-                    | Command::Usb | Command::Wifi | Command::Dimmer | Command::Brighter)
+                    | Command::Usb | Command::Wifi | Command::Agree | Command::Dimmer | Command::Brighter)
             {
                 d.app.popup = None;
             }

@@ -56,6 +56,7 @@ fn layout(area: Rect, app: &App) -> Option<Layout> {
             || app.script.is_some()
             || app.ed.marking()
             || app.asked()
+            || app.listening().is_some()
             || matches!(app.popup, Some(Popup::Find(_) | Popup::Menu(_)))
     };
     // With boxes it covers their bottom edge for a while, so the text never moves.
@@ -132,7 +133,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         shell_box(buf, area, app, boxed);
     }
     if let Some(bar) = bar {
-        status(buf, bar, app, boxed);
+        status(buf, bar, app, boxed, menus_shown);
     }
     if menus_shown || matches!(app.popup, Some(Popup::Menu(_))) {
         menus(buf, area, app, boxed);
@@ -294,6 +295,7 @@ fn menus(buf: &mut Buffer, area: Rect, app: &App, boxed: bool) {
     if boxed && let Some(b) = app.battery() {
         right = battery(buf, right, y, b, area.width >= 90, back, theme).saturating_sub(3);
     }
+    right = listening(buf, right, y, app, back);
     if let Some(menu) = open {
         dropdown(buf, area, under, menu, theme);
     } else if app.popup.is_none() {
@@ -768,12 +770,22 @@ fn state(app: &App) -> (&'static str, Slot) {
     }
 }
 
-fn status(buf: &mut Buffer, area: Rect, app: &mut App, boxed: bool) {
+/// Show whether it's listening, so that it ends at `right`. Returns the start column.
+fn listening(buf: &mut Buffer, right: u16, y: u16, app: &App, back: Slot) -> u16 {
+    let Some((text, ready)) = app.listening() else { return right };
+    put_right(buf, right, y, text, app.theme.style(if ready { Slot::Red } else { Slot::Amber }, back)).saturating_sub(3)
+}
+
+fn status(buf: &mut Buffer, area: Rect, app: &mut App, boxed: bool, menus: bool) {
     let theme = app.theme;
     let on = |slot| theme.style(slot, Slot::Panel);
     fill(buf, area, on(Slot::Text));
     let (x, y) = (area.x + 1, area.y);
-    let right = area.right() - 1;
+    let mut right = area.right() - 1;
+    // It's in the corner at the top if there's anything up there.
+    if !menus {
+        right = listening(buf, right, y, app, Slot::Panel);
+    }
 
     if let Some(Popup::Find(find)) = &app.popup {
         let end = put(buf, x, y, right - x, "Find:", on(Slot::BrightAmber)) + 1;
@@ -813,7 +825,6 @@ fn status(buf: &mut Buffer, area: Rect, app: &mut App, boxed: bool) {
     }
 
     // Right to left, so the note's name gets whatever room is left.
-    let mut right = right;
     if !boxed && let Some(b) = app.battery() {
         right = battery(buf, right, y, b, false, Slot::Panel, theme).saturating_sub(3);
     }

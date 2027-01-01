@@ -1,0 +1,16 @@
+[package]
+name = "nw-listen"
+version = "0.1.0"
+edition = "2024"
+description = "Writes down what the microphone hears, for nw"
+license = "MIT"
+publish = false
+
+[dependencies]
+alsa = "0.12.2"
+libc = "0.2.192"
+sherpa-onnx = "2.0.4"
+signal-hook = "0.4.7"
+
+[profile.release]
+strip = true
